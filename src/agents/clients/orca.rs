@@ -18,12 +18,14 @@
 
 use super::{Client, Launch, NewWorktree, Run};
 use crate::agents::dispatch::{json_string, Trouble};
+use crate::agents::permission;
 
 #[derive(Debug)]
 pub struct Orca;
 
 /// The agent arguments Orca may launch Claude with that still ask before acting: none at all (its
-/// "Manual", so Claude's own settings decide), and the explicit ask and accept-edits modes. Claude is
+/// "Manual", so Claude's own settings decide, and those are read too), and the explicit ask and
+/// accept-edits modes. Claude is
 /// the only agent for now; another one brings its own asking modes. An allowlist,
 /// not a list of the bypass flags, so a mode Orca adds later is refused until somebody looks at it.
 const ASKING: &[&str] = &["", "--permission-mode default", "--permission-mode acceptEdits"];
@@ -46,7 +48,7 @@ impl Client for Orca {
         "https://orca.dev"
     }
     fn note(&self) -> &'static str {
-        "Orca must be running, and its agent permissions set to Manual or Ask (Settings > Agents > Agent permissions). An agent Orca would let act without asking is closed before it gets the pull request."
+        "Orca must be running, and its agent permissions set to Manual or Ask (Settings > Agents > Agent permissions). An agent Orca would let act without asking is closed before it gets the pull request, unless Permissions below lets agents run in your own mode."
     }
     /// Every agent Orca lists, by the worktree in its `worktreeId` (`<repo-id>::<path>`). A finished one
     /// stays listed while it sleeps, and still counts: its worktree is still somebody's. Orca not
@@ -92,61 +94,88 @@ impl Client for Orca {
     }
 
     fn start(&self, l: &Launch, run: &mut Run) -> Result<(), Trouble> {
-        let tool = self.tool();
-        let at = format!("path:{}", l.worktree);
-        let created = orca(tool, run, &["terminal", "create", "--worktree", &at, "--title", l.slug, "--command", l.kind, "--json"])
-            .map_err(|e| Trouble::Passing(format!("Orca would not open a terminal for the agent: {e}")))?;
-        let handle = json_string(&created, "handle").ok_or_else(|| Trouble::Passing("Orca opened no terminal".to_string()))?;
-
-        // Before anything else, and before it is told what the pull request is. Missing is not "": Orca
-        // leaves `launchConfig` out when it has none, and "" is Manual, so only a reported "" passes.
-        let Some(args) = json_string(&created, "agentArgs") else {
-            let _ = orca(tool, run, &["terminal", "close", "--terminal", &handle, "--json"]);
-            return Err(Trouble::Setup(format!(
-                "Orca did not say how it starts {}, so whether it asks before acting is unknown, and it was closed before it \
-                 got the pull request. Check that Orca knows {0} as an agent",
-                l.kind
-            )));
-        };
-        // Some full-access switches are environment variables rather than arguments (goose's
-        // `GOOSE_MODE=auto`), so an asking launch sets nothing there either. Missing counts as set.
-        let env = literal(&created, "agentEnv")
-            .and_then(|v| v.strip_prefix('{'))
-            .and_then(|v| v.find('}').map(|end| v[..end].trim().to_string()));
-        if !ASKING.contains(&args.trim()) || env.as_deref() != Some("") {
-            let _ = orca(tool, run, &["terminal", "close", "--terminal", &handle, "--json"]);
-            let with = match env.as_deref() {
-                Some("") => args.clone(),
-                Some(set) => format!("{args} and the environment {{{set}}}"),
-                None => format!("{args} and an environment it did not report"),
-            };
-            return Err(Trouble::Setup(format!(
-                "Orca starts {} with {with}, which lets it act without asking you, so it was closed before it got the \
-                 pull request. In Orca, set Settings > Agents > Agent permissions to Manual or Ask",
-                l.kind
-            )));
-        }
-
-        let by_hand = format!("{tool} terminal send --terminal {handle} --text \"<the {} prompt>\" --enter", l.slug);
-        let not_ready = |why: &str| {
-            Trouble::Passing(format!(
-                "the agent is running in Orca but never became ready ({why}), so its prompt was not sent. Answer it there, then run {by_hand}"
-            ))
-        };
-        let waited = orca(tool, run, &["terminal", "wait", "--terminal", &handle, "--for", "tui-idle", "--timeout-ms", READY_WAIT_MS, "--json"])
-            .map_err(|e| not_ready(&e))?;
-        if !is_true(&waited, "satisfied") {
-            return Err(not_ready(&json_string(&waited, "blockedReason").unwrap_or_else(|| "it timed out".to_string())));
-        }
-
-        let sent = orca(tool, run, &["terminal", "send", "--terminal", &handle, "--text", l.prompt, "--enter", "--wait-submit", SUBMIT_WAIT_S, "--json"])
-            .map_err(|e| Trouble::Passing(format!("the prompt did not arrive: {e}. Send it with {by_hand}")))?;
-        // Accepted is not arrived: the agent has to be seen starting a turn on it.
-        if !sent.contains("turn_started") {
-            return Err(Trouble::Passing(format!("the prompt was taken but its turn never started. Look at the agent in Orca, or send it with {by_hand}")));
-        }
-        Ok(())
+        start_with(l, run, &permission::read_settings())
     }
+}
+
+/// `start`, with Claude's settings handed in, so a test does not read this machine's.
+fn start_with(l: &Launch, run: &mut Run, settings: &[(String, Option<String>)]) -> Result<(), Trouble> {
+    let tool = Orca.tool();
+    let at = format!("path:{}", l.worktree);
+    let created = orca(tool, run, &["terminal", "create", "--worktree", &at, "--title", l.slug, "--command", l.kind, "--json"])
+        .map_err(|e| Trouble::Passing(format!("Orca would not open a terminal for the agent: {e}")))?;
+    let handle = json_string(&created, "handle").ok_or_else(|| Trouble::Passing("Orca opened no terminal".to_string()))?;
+    if l.guard {
+        guard(l, run, &created, &handle, settings)?;
+    }
+    send_prompt(l, run, &handle)
+}
+
+/// The permission guard, before the agent is told what the pull request is: anything but asking is
+/// closed again.
+fn guard(l: &Launch, run: &mut Run, created: &str, handle: &str, settings: &[(String, Option<String>)]) -> Result<(), Trouble> {
+    let tool = Orca.tool();
+    // Missing is not "": Orca leaves `launchConfig` out when it has none, and "" is Manual, so only
+    // a reported "" passes.
+    let Some(args) = json_string(created, "agentArgs") else {
+        let _ = orca(tool, run, &["terminal", "close", "--terminal", handle, "--json"]);
+        return Err(Trouble::Guarded(format!(
+            "Orca did not say how it starts {}, so whether it asks before acting is unknown, and it was closed before it \
+             got the pull request. Check that Orca knows {0} as an agent",
+            l.kind
+        )));
+    };
+    // Some full-access switches are environment variables rather than arguments (goose's
+    // `GOOSE_MODE=auto`), so an asking launch sets nothing there either. Missing counts as set.
+    let env = literal(created, "agentEnv")
+        .and_then(|v| v.strip_prefix('{'))
+        .and_then(|v| v.find('}').map(|end| v[..end].trim().to_string()));
+    if !ASKING.contains(&args.trim()) || env.as_deref() != Some("") {
+        let _ = orca(tool, run, &["terminal", "close", "--terminal", handle, "--json"]);
+        let with = match env.as_deref() {
+            Some("") => args.clone(),
+            Some(set) => format!("{args} and the environment {{{set}}}"),
+            None => format!("{args} and an environment it did not report"),
+        };
+        return Err(Trouble::Guarded(format!(
+            "Orca starts {} with {with}, which lets it act without asking you, so it was closed before it got the \
+             pull request. In Orca, set Settings > Agents > Agent permissions to Manual or Ask, or let agents run in \
+             your own mode under Permissions on the Agents page",
+            l.kind
+        )));
+    }
+    // Orca's Manual passes no mode, so Claude starts in your own `defaultMode`.
+    if args.trim().is_empty()
+        && let Some(why) = permission::refusal(settings)
+    {
+        let _ = orca(tool, run, &["terminal", "close", "--terminal", handle, "--json"]);
+        return Err(Trouble::Guarded(format!("Orca starts {} with no mode of its own, so {why}", l.kind)));
+    }
+    Ok(())
+}
+
+/// Once the agent is ready, its prompt, seen to start a turn.
+fn send_prompt(l: &Launch, run: &mut Run, handle: &str) -> Result<(), Trouble> {
+    let tool = Orca.tool();
+    let by_hand = format!("{tool} terminal send --terminal {handle} --text \"<the {} prompt>\" --enter", l.slug);
+    let not_ready = |why: &str| {
+        Trouble::Passing(format!(
+            "the agent is running in Orca but never became ready ({why}), so its prompt was not sent. Answer it there, then run {by_hand}"
+        ))
+    };
+    let waited = orca(tool, run, &["terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", READY_WAIT_MS, "--json"])
+        .map_err(|e| not_ready(&e))?;
+    if !is_true(&waited, "satisfied") {
+        return Err(not_ready(&json_string(&waited, "blockedReason").unwrap_or_else(|| "it timed out".to_string())));
+    }
+
+    let sent = orca(tool, run, &["terminal", "send", "--terminal", handle, "--text", l.prompt, "--enter", "--wait-submit", SUBMIT_WAIT_S, "--json"])
+        .map_err(|e| Trouble::Passing(format!("the prompt did not arrive: {e}. Send it with {by_hand}")))?;
+    // Accepted is not arrived: the agent has to be seen starting a turn on it.
+    if !sent.contains("turn_started") {
+        return Err(Trouble::Passing(format!("the prompt was taken but its turn never started. Look at the agent in Orca, or send it with {by_hand}")));
+    }
+    Ok(())
 }
 
 /// Runs one Orca command. A refusal can come back on stdout with a zero exit (`"ok": false`), so that
@@ -245,7 +274,54 @@ mod tests {
     const SENT: &str = r#"{"ok": true, "result": {"send": {"handle": "term_9cde", "accepted": true, "prompt": {"stages": ["input_accepted", "turn_started"], "provider": "claude"}}}}"#;
 
     fn launch() -> Launch<'static> {
-        Launch { slug: "pr-1-x", kind: "claude", prompt: "Review it\nline two", worktree: "/w/pr-1-x", place: "/w/pr-1-x" }
+        Launch { slug: "pr-1-x", kind: "claude", prompt: "Review it\nline two", worktree: "/w/pr-1-x", place: "/w/pr-1-x", guard: true }
+    }
+
+    fn mode(m: &str) -> Vec<(String, Option<String>)> {
+        vec![("/home/me/.claude/settings.json".to_string(), Some(format!(r#"{{"permissions":{{"defaultMode":"{m}"}}}}"#)))]
+    }
+
+    /// Orca's Manual adds nothing, so Claude starts in your own `defaultMode`. One that does not ask is
+    /// closed before the prompt, as a flag that does not ask is; one that asks goes ahead.
+    #[test]
+    fn manual_in_orca_with_a_default_mode_that_does_not_ask_is_closed() {
+        let (mut run, ran) = recorder(|line| if line.contains("terminal create") { Ok(created("")) } else { Ok(r#"{"ok": true}"#.into()) });
+        let Err(Trouble::Guarded(said)) = start_with(&launch(), &mut run, &mode("auto")) else { panic!() };
+        assert!(said.contains("auto") && said.contains("/home/me/.claude/settings.json"), "{said}");
+        let ran = ran.borrow();
+        assert_eq!(ran[1], format!("{TOOL} terminal close --terminal term_9cde --json"));
+        assert!(!ran.iter().any(|l| l.contains("terminal send")), "no prompt: {ran:?}");
+
+        let (mut run, _) = recorder(|line| match line {
+            l if l.contains("terminal create") => Ok(created("")),
+            l if l.contains("terminal wait") => Ok(READY.into()),
+            _ => Ok(SENT.into()),
+        });
+        assert_eq!(start_with(&launch(), &mut run, &mode("plan")), Ok(()));
+    }
+
+    /// An explicit flag beats `defaultMode`, so an asking flag goes ahead whatever your settings say.
+    #[test]
+    fn an_asking_flag_beats_a_default_mode_that_does_not_ask() {
+        let (mut run, _) = recorder(|line| match line {
+            l if l.contains("terminal create") => Ok(created("--permission-mode default")),
+            l if l.contains("terminal wait") => Ok(READY.into()),
+            _ => Ok(SENT.into()),
+        });
+        assert_eq!(start_with(&launch(), &mut run, &mode("auto")), Ok(()));
+    }
+
+    /// With the guard off nothing is checked: Orca's own setting decides, bypass included.
+    #[test]
+    fn with_the_guard_off_orca_decides() {
+        let (mut run, ran) = recorder(|line| match line {
+            l if l.contains("terminal create") => Ok(created("--dangerously-skip-permissions")),
+            l if l.contains("terminal wait") => Ok(READY.into()),
+            _ => Ok(SENT.into()),
+        });
+        assert_eq!(start_with(&Launch { guard: false, ..launch() }, &mut run, &mode("auto")), Ok(()));
+        assert!(ran.borrow().iter().any(|l| l.contains("terminal send")));
+        assert!(!Orca.sets_mode());
     }
 
     /// Every agent Orca lists is a claim on its worktree, whatever its state: a finished one is listed
@@ -323,7 +399,7 @@ mod tests {
             l if l.contains("terminal wait") => Ok(READY.into()),
             _ => Ok(SENT.into()),
         });
-        assert_eq!(Orca.start(&launch(), &mut run), Ok(()));
+        assert_eq!(start_with(&launch(), &mut run, &[]), Ok(()));
         let ran = ran.borrow();
         assert_eq!(ran[0], format!("{TOOL} terminal create --worktree path:/w/pr-1-x --title pr-1-x --command claude --json"));
         assert_eq!(ran[1], format!("{TOOL} terminal wait --terminal term_9cde --for tui-idle --timeout-ms 120000 --json"));
@@ -337,7 +413,7 @@ mod tests {
     fn an_agent_orca_lets_skip_its_prompts_is_closed_before_its_prompt() {
         for args in ["--dangerously-skip-permissions", "--permission-mode auto", "--permission-mode default --dangerously-skip-permissions"] {
             let (mut run, ran) = recorder(move |line| if line.contains("terminal create") { Ok(created(args)) } else { Ok(r#"{"ok": true}"#.into()) });
-            let Err(Trouble::Setup(said)) = Orca.start(&launch(), &mut run) else { panic!("{args}") };
+            let Err(Trouble::Guarded(said)) = start_with(&launch(), &mut run, &[]) else { panic!("{args}") };
             assert!(said.contains(args) && said.contains("Agent permissions"), "{said}");
             let ran = ran.borrow();
             assert_eq!(ran[1], format!("{TOOL} terminal close --terminal term_9cde --json"), "{args}");
@@ -351,7 +427,7 @@ mod tests {
     fn an_agent_orca_does_not_say_how_it_started_is_closed_before_its_prompt() {
         let unsaid = r#"{"ok": true, "result": {"terminal": {"launchAgent": "claude", "handle": "term_9cde"}}}"#;
         let (mut run, ran) = recorder(move |line| if line.contains("terminal create") { Ok(unsaid.into()) } else { Ok(r#"{"ok": true}"#.into()) });
-        let Err(Trouble::Setup(said)) = Orca.start(&launch(), &mut run) else { panic!() };
+        let Err(Trouble::Guarded(said)) = start_with(&launch(), &mut run, &[]) else { panic!() };
         assert!(said.contains("did not say how it starts claude"), "{said}");
         let ran = ran.borrow();
         assert_eq!(ran[1], format!("{TOOL} terminal close --terminal term_9cde --json"));
@@ -364,7 +440,7 @@ mod tests {
     fn an_agent_orca_lets_skip_its_prompts_through_its_environment_is_closed() {
         let env = r#"{"ok": true, "result": {"terminal": {"launchConfig": {"agentArgs": "", "agentEnv": {"GOOSE_MODE": "auto"}}, "handle": "term_9cde"}}}"#;
         let (mut run, ran) = recorder(move |line| if line.contains("terminal create") { Ok(env.into()) } else { Ok(r#"{"ok": true}"#.into()) });
-        let Err(Trouble::Setup(said)) = Orca.start(&launch(), &mut run) else { panic!() };
+        let Err(Trouble::Guarded(said)) = start_with(&launch(), &mut run, &[]) else { panic!() };
         assert!(said.contains("GOOSE_MODE") && said.contains("Agent permissions"), "{said}");
         assert!(!ran.borrow().iter().any(|l| l.contains("terminal send")), "no prompt");
     }
@@ -377,7 +453,7 @@ mod tests {
             l if l.contains("terminal wait") => Ok(r#"{"ok": true, "result": {"wait": {"satisfied": false, "blockedReason": "agent-startup-menu-prompt"}}}"#.into()),
             _ => Ok(SENT.into()),
         });
-        let Err(Trouble::Passing(said)) = Orca.start(&launch(), &mut run) else { panic!() };
+        let Err(Trouble::Passing(said)) = start_with(&launch(), &mut run, &[]) else { panic!() };
         assert!(said.contains("agent-startup-menu-prompt") && said.contains("terminal send --terminal term_9cde"), "{said}");
         assert!(!ran.borrow().iter().any(|l| l.contains("terminal send")));
     }
@@ -390,7 +466,7 @@ mod tests {
             l if l.contains("terminal wait") => Ok(READY.into()),
             _ => Ok(r#"{"ok": true, "result": {"send": {"accepted": true, "prompt": {"stages": ["input_accepted"]}}}}"#.into()),
         });
-        let Err(Trouble::Passing(said)) = Orca.start(&launch(), &mut run) else { panic!() };
+        let Err(Trouble::Passing(said)) = start_with(&launch(), &mut run, &[]) else { panic!() };
         assert!(said.contains("never started"), "{said}");
     }
 }

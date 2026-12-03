@@ -95,7 +95,8 @@ Below the switch, two cards, both folded shut until you open them:
 | Key | Default | Meaning |
 |---|---|---|
 | `agents` | `off` | On or off. What Switch on and Switch off write. An unrecognised value leaves it off |
-| `agentsClient` | `herdr` | Where agents open: `herdr` (Herdr in a terminal), `herdr-app` (the [Herdr app](#the-herdr-app)) or `orca` ([Orca](#orca)). An unrecognised value is `herdr` |
+| `agentsClient` | `herdr` | Where agents open: `herdr` (Herdr in a terminal), `herdr-app` (the [Herdr app](#the-herdr-app)), `orca` ([Orca](#orca)) or `claude-desktop` ([Claude Desktop](#claude-desktop)). An unrecognised value is `herdr` |
+| `agentsPermissionGuard` | empty | `block` or `run`: what happens when an agent would start without asking you. Empty means never chosen, which blocks too. See [The permission guard](#the-permission-guard) |
 | `agentsKind` | `claude` | Which agent starts. Claude is the only one for now; the page shows it as a choice of one |
 | `agentsWorkRequired` | `on` | Start agents for the amber bar: your pull requests that need work |
 | `agentsRequestedReviews` | `on` | Start agents for the red bar: reviews requested of you |
@@ -136,7 +137,8 @@ shortcut or autostart, none of which carry a shell's environment.
 ### What it needs
 
 The chosen client's program and `git`, on `PATH`: `herdr` for Herdr in a terminal, `hc` for the Herdr
-app, `orca-ide` for Orca (`orca` on Windows and macOS). The client card shows each as a chip and names any that
+app, `orca-ide` for Orca (`orca` on Windows and macOS). Claude Desktop is an app with no program on `PATH`,
+so its chip is green once its data folder is there, which is after its first Code session. The client card shows each as a chip and names any that
 will not run, and nothing is started until they all do. No forge tool is required by GitHoot; the agent reads
 its pull request with the one that fits (`gh` for GitHub, `glab` for GitLab), signed in as you, so
 have that installed for the portals you use.
@@ -196,9 +198,47 @@ for a branch on the remote.
 
 The other control is the agent's own permission prompt, for anything explicit such as
 `git push origin …`. The client starts it interactively, so a `gh pr review`, a `glab mr merge` or an
-explicit push asks you first, in its terminal. That holds only while the agent is never started with
-`--dangerously-skip-permissions`, which is why GitHoot refuses an Orca launch that would add it (see
-[Orca](#orca)).
+explicit push asks you first, in its terminal. That holds only while the agent starts in a mode that
+asks, which is what [the permission guard](#the-permission-guard) sees to.
+
+## The permission guard
+
+An agent must start in a Claude permission mode that asks before acting: `default` (Manual),
+`acceptEdits` or `plan`. Not `auto`, where a classifier decides instead of you, and not `dontAsk` or
+`bypassPermissions`. The guard holds this the same way for every client, as far as each lets GitHoot:
+
+| Client | How |
+|---|---|
+| Herdr in a terminal, Herdr app | GitHoot starts `claude` itself, so it adds `--permission-mode default`. That beats any `defaultMode` in your settings, so your own `auto` stays yours and these agents still ask |
+| Orca | Orca picks the arguments. GitHoot checks the ones Orca reports, and with Orca's Manual, which passes none, it reads your `permissions.defaultMode` too. Anything that would not ask is closed before the prompt |
+| Claude Desktop | Its link takes no mode. GitHoot reads `permissions.defaultMode`, and a session that would not ask is not opened |
+
+`permissions.defaultMode` is read from managed settings first (`C:\Program Files\ClaudeCode\`,
+`/Library/Application Support/ClaudeCode/` or `/etc/claude-code/`, file `managed-settings.json`), then
+from `~/.claude/settings.json`.
+
+**Run in your own mode instead.** Under **Permissions** on the Agents page, choose between **Block it**
+and **Run it in my own permission mode**. Run asks you to confirm first: agents then start in whatever
+your settings say, `auto` and bypass included, and may push without asking you. GitHoot adds no flag
+and refuses nothing. `agentsPermissionGuard=run` in `config.txt` does the same.
+
+**Never chosen means Block, and it tells you once.** The first time ever that the guard stops an agent,
+or starts one in Manual for you, GitHoot shows one desktop notification. Clicking it opens the Agents
+page at the setting. It is never shown again, whatever you choose. The marker is
+`~/.githoot/agents/permission.noticed`; delete it to see the notification once more.
+
+Desktop notifications, this one and Orca's, show on every platform, each its own way:
+
+- **Windows:** a toast. GitHoot registers itself for toasts under
+  `HKCU\Software\Classes\AppUserModelId\HerrDerb.GitHoot` when it starts. Per user, no elevation.
+- **macOS:** only when GitHoot runs as `githoot.app`. macOS asks once whether GitHoot may notify you.
+  A `cargo run` shows none.
+- **Linux:** the desktop's notification service. A service without actions shows it, but a click
+  opens nothing.
+
+A click opens the page only while GitHoot runs: the page's address changes with every start, so the
+notification carries only which page, and GitHoot makes the address at click time. If a notification
+cannot be shown, the log says what it would have said, and the guard's one tries again the next time.
 
 What GitHoot does **not** hand over: its own credential. GitHoot's token is read-only and never
 leaves it. The agent reads the diff and the comments itself, with `gh` or `glab`, under your credential.
@@ -238,8 +278,8 @@ is `orca-ide` on Linux, where `orca` is the GNOME screen reader, and `orca` on W
 be running**: GitHoot never starts it, since that would mean opening a window on its own. If it is
 not, nothing is done for the pull request yet: GitHoot shows a **desktop notification**, "An agent is
 waiting to start: Orca is not running. Open Orca", once per time Orca goes missing rather than every
-pass, the log says so once, and the agent starts on the first pass after you open Orca. The
-notification is Linux only for now; on Windows and macOS the log line is all there is.
+pass, the log says so once, and the agent starts on the first pass after you open Orca. See
+[The permission guard](#the-permission-guard) for where notifications show.
 Every call runs with `ORCA_TELEMETRY_DISABLED=1`, as Orca otherwise reports usage to an analytics
 service.
 
@@ -251,7 +291,11 @@ each launch reports the arguments it used. So GitHoot checks them, and an agent 
 without asking (Yolo, or Auto) is closed again before it is given the pull request, with this in
 the log until the setting is changed:
 
-> `Orca starts claude with --dangerously-skip-permissions, which lets it act without asking you, so it was closed before it got the pull request. In Orca, set Settings > Agents > Agent permissions to Manual or Ask`
+> `Orca starts claude with --dangerously-skip-permissions, which lets it act without asking you, so it was closed before it got the pull request. In Orca, set Settings > Agents > Agent permissions to Manual or Ask, or let agents run in your own mode under Permissions on the Agents page`
+
+Orca's Manual adds no mode at all, so Claude then starts in your own `permissions.defaultMode`. If
+that is `auto` or bypass, the agent is closed too, and the log names the file that sets it. All of
+this is [the permission guard](#the-permission-guard), and choosing Run there switches it off.
 
 What a dispatch does there:
 
@@ -266,6 +310,51 @@ What a dispatch does there:
 - **Who is working:** every agent `agent list` shows in one of these worktrees, finished ones
   included, since Orca keeps those listed while they sleep.
 
+## Claude Desktop
+
+**Experimental**, tagged so beside its option on the page. With **Claude Desktop** chosen, GitHoot
+opens each agent as a new session in the Code tab of [Claude Desktop](https://claude.com/download),
+through the link Claude Desktop documents for other programs:
+[`claude://code/new`](https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link).
+Claude Desktop starts itself if it is not running.
+
+**It is semi-manual: you confirm and you send.** Claude Desktop treats a folder that comes from a link
+as untrusted, so it asks you to confirm the worktree every time, even one you trusted before. The
+prompt is only filled in: nothing runs until you press send. GitHoot cannot see whether you did, so
+the log says "started" once the session is opened, and a pull request you never sent for waits in its
+open session until you send or archive it.
+
+**Your default permission mode must ask before acting.** No link parameter or command sets the mode
+a session starts in. A new folder starts in `permissions.defaultMode` from managed settings, or from
+your own `~/.claude/settings.json`; Claude Desktop ignores `auto` and bypass in a project's
+`.claude/` folder. So GitHoot reads those two files, and a launch that would start in anything but
+`default` (Manual), `acceptEdits` or `plan`, such as `auto` or `bypassPermissions`, is refused before
+the link is opened, with this in the log until the setting is changed:
+
+> `Claude Desktop was not opened: it would start in auto, set by permissions.defaultMode in C:\Users\you\.claude\settings.json, which lets it act without asking you. Set it to default, acceptEdits or plan, or let agents run in your own mode under Permissions on the Agents page`
+
+That is [the permission guard](#the-permission-guard); choosing Run there opens the session in your
+own mode instead.
+
+The mode picker under the prompt box shows the mode before you send. Check it there too: Claude
+Desktop remembers a mode you picked per folder, and a recycled worktree has the same path as before.
+
+What a dispatch does there:
+
+- **The worktree** is made with plain `git worktree add`, as for the Herdr app. Leave Claude
+  Desktop's **Worktree** switch off for these sessions: the worktree is already one.
+- **The agent** opens with `claude://code/new?folder=<worktree>&q=<prompt>`, both URL-encoded, handed
+  to the system: `rundll32 url.dll,FileProtocolHandler` on Windows, `open` on macOS, `xdg-open` on
+  Linux. Claude Desktop cuts a prompt in a link at about 14,000 characters, so a longer one is not
+  opened at all rather than sent cut.
+- **Who is working:** Claude Desktop has no command that lists its sessions. It keeps one file per
+  Code session in its data folder, with the folder the session was opened on and whether you archived
+  it, and GitHoot reads those: every session you have not archived holds its worktree. That file
+  format is Claude Desktop's own and undocumented, so a file GitHoot cannot read makes it unsure, and
+  no worktree is recycled until it can.
+- **Closing:** GitHoot cannot close a Claude Desktop session, so a merged pull request's worktree
+  stays until you archive its session.
+
 Adding another client is one new file in `src/agents/clients/` and one more option on the radio.
 
 ## Who is already working a pull request
@@ -275,10 +364,11 @@ somebody working that pull request. A live agent sitting in the worktree is the 
 agent counts, not a shell: in Herdr in a terminal that is a named agent, one GitHoot started,
 because Herdr keeps a plain shell pane in a worktree after its agent has gone. In the app it is a
 named terminal or any terminal reporting an agent status, since there only an agent reports one. In
-Orca it is every agent it lists.
+Orca it is every agent it lists. In Claude Desktop it is every Code session it keeps and you have not
+archived.
 
 When the agent has gone but its worktree is still on disk, the worktree is reused if Herdr in a
-terminal still knows it, recycled if it does not (the app and Orca never do) **and** it holds no
+terminal still knows it, recycled if it does not (the app, Orca and Claude Desktop never do) **and** it holds no
 uncommitted changes and no unpushed commits, and **left alone with a line in the log** if it holds
 either. GitHoot never deletes work.
 
@@ -400,6 +490,14 @@ A state file has one line per pull request: its key, its `updated_at`, what happ
 `seen`, `there`, or `0` for a failed start), when, and the note the page shows. A `1` from an older
 release could have been a start or a baseline, so it reads as taken as seen, and the page offers Start
 agent. That is harmless if an agent is in fact there: a start finds it and leaves it alone.
+
+## Upgrading to the permission guard
+
+Before the guard, the Herdr clients started `claude` with no mode, so an agent started in whatever
+your `permissions.defaultMode` said, `auto` included. **Now they start in Manual** and ask before
+acting, and Orca also closes an agent whose mode comes from a `defaultMode` that would not ask. To keep
+the old behaviour, choose **Run it in my own permission mode** under **Permissions** on the Agents page.
+The first time the guard acts, a notification leads you there.
 
 ## Upgrading from the Herdr dispatcher (3.4.x)
 
