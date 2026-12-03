@@ -208,8 +208,10 @@ display:flex;align-items:center;gap:.55rem;min-width:0;overflow-wrap:break-word}
 .rule{display:none}\
 .sub{color:var(--dim);font-size:.875rem;margin:0 0 1rem;font-variant-numeric:tabular-nums}\
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:1rem 1.1rem;margin-bottom:.75rem}\
-#items>.card{position:relative;margin-bottom:.5rem;padding:.85rem 1.1rem .85rem 1.25rem;border-radius:0 var(--r) var(--r) 0}\
-#items>.card::before{content:'';position:absolute;left:-1px;top:-1px;bottom:-1px;width:3px;background:var(--accent)}\
+#items>.card{margin-bottom:.5rem;padding:.85rem 1.1rem .85rem 1.25rem}\
+#items>.card,.intro-review,.intro-merge,.intro-changes{position:relative;border-radius:0 var(--r) var(--r) 0}\
+#items>.card::before,.intro-review::before,.intro-merge::before,.intro-changes::before{content:'';position:absolute;left:-1px;top:-1px;bottom:-1px;width:3px;background:var(--accent)}\
+.intro-review::before{background:var(--c-review)}.intro-merge::before{background:var(--c-merge)}.intro-changes::before{background:var(--c-changes)}\
 #items>.card:hover{background:color-mix(in srgb,var(--sunk) 55%,var(--card))}\
 .card h2{font-size:1rem;margin:0 0 .25rem;font-weight:600;letter-spacing:-.005em;line-height:1.35}\
 .card a{color:inherit;text-decoration:none}\
