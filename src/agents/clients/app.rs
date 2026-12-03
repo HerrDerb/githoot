@@ -17,6 +17,7 @@
 
 use super::{Client, Launch, NewWorktree, Run};
 use crate::agents::dispatch::{json_string, Trouble};
+use crate::agents::permission;
 
 #[derive(Debug)]
 pub struct HerdrApp;
@@ -30,6 +31,10 @@ impl Client for HerdrApp {
     }
     fn tool(&self) -> &'static str {
         "hc"
+    }
+    /// `hc run` runs the agent with exactly the arguments GitHoot gives it.
+    fn sets_mode(&self) -> bool {
+        true
     }
     fn install_url(&self) -> &'static str {
         "https://herdr.dev"
@@ -69,14 +74,18 @@ impl Client for HerdrApp {
     /// request fails instead of doubling up. `--keep` is what the app gives the terminals it adopts.
     fn start(&self, l: &Launch, run: &mut Run) -> Result<(), Trouble> {
         let space = format!("herdr.space=githoot-{}", l.slug);
-        let args = ["run", "--bg", "--json", "--no-parent", "--keep", "--name", l.slug, "--cwd", l.worktree, "--label", &space, "--", l.kind, l.prompt];
+        let mut args = vec!["run", "--bg", "--json", "--no-parent", "--keep", "--name", l.slug, "--cwd", l.worktree, "--label", &space, "--", l.kind];
+        if l.guard {
+            args.extend_from_slice(&permission::FLAG);
+        }
+        let command = args[args.iter().position(|a| *a == "--").map_or(0, |at| at + 1)..].join(" ");
+        args.push(l.prompt);
         run("hc", &args).map(|_| ()).map_err(|e| {
             Trouble::Passing(format!(
                 "the Herdr app would not start the agent: {e}. Start it yourself: \
-                 hc run --bg --no-parent --name {slug} --cwd {wt} --label {space} -- {kind} \"<the {slug} prompt>\"",
+                 hc run --bg --no-parent --name {slug} --cwd {wt} --label {space} -- {command} \"<the {slug} prompt>\"",
                 slug = l.slug,
                 wt = l.worktree,
-                kind = l.kind,
             ))
         })
     }
@@ -94,7 +103,7 @@ mod tests {
     use super::*;
 
     fn launch(kind: &str) -> Launch<'_> {
-        Launch { slug: "pr-1-x", kind, prompt: "Review it", worktree: "/w/pr-1-x", place: "/w/pr-1-x" }
+        Launch { slug: "pr-1-x", kind, prompt: "Review it", worktree: "/w/pr-1-x", place: "/w/pr-1-x", guard: true }
     }
 
     /// Closing an agent kills its terminal and removes it, by the name `agents` reported.
@@ -155,8 +164,20 @@ mod tests {
         assert_eq!(HerdrApp.start(&launch("claude"), &mut run), Ok(()));
         assert_eq!(
             ran.borrow().as_slice(),
+            ["hc run --bg --json --no-parent --keep --name pr-1-x --cwd /w/pr-1-x --label herdr.space=githoot-pr-1-x -- claude --permission-mode default Review it"]
+        );
+    }
+
+    /// With the guard off nothing is added, so your own settings decide the mode.
+    #[test]
+    fn with_the_guard_off_your_own_mode_decides() {
+        let (mut run, ran) = recorder(|_| Ok(r#"{"address":"t9","name":"pr-1-x","state":"live"}"#.into()));
+        assert_eq!(HerdrApp.start(&Launch { guard: false, ..launch("claude") }, &mut run), Ok(()));
+        assert_eq!(
+            ran.borrow().as_slice(),
             ["hc run --bg --json --no-parent --keep --name pr-1-x --cwd /w/pr-1-x --label herdr.space=githoot-pr-1-x -- claude Review it"]
         );
+        assert!(HerdrApp.sets_mode());
     }
 
     /// The worktree is ready by now, so the line says how to finish by hand.

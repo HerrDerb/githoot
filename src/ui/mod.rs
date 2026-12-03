@@ -240,6 +240,15 @@ pub fn layout_with_note(site: &Site, place: &Place, title: &str, refresh: Option
 /// suggestion, Backspace in an empty box takes the last chip off. Nothing saves itself: Save does.
 pub(crate) const SITE_SCRIPT: &str = "(function(){\
 document.querySelectorAll('form[data-autosave]').forEach(function(f){f.classList.add('auto');});\
+/* a pick that asks first, ahead of the autosave: a No puts the radios back as they were, and nothing is saved */\
+var was={};document.querySelectorAll('fieldset[data-pick] input:checked').forEach(function(i){was[i.name]=i.value;});\
+document.addEventListener('change',function(ev){var t=ev.target;if(!t.closest||!t.closest('fieldset[data-pick]'))return;\
+if(t.matches('input[data-confirm]')&&t.checked&&!confirm(t.getAttribute('data-confirm'))){t.checked=false;\
+var back=was[t.name]&&t.form.querySelector('input[name=\"'+t.name+'\"][value=\"'+was[t.name]+'\"]');if(back)back.checked=true;\
+ev.stopImmediatePropagation();return;}was[t.name]=t.value;},true);\
+/* a link to a field, such as a notification's: scrolled to, with the focus in it */\
+if(location.hash.indexOf('#field-')===0){var linked=document.getElementById(location.hash.slice(1));\
+if(linked){linked.scrollIntoView({block:'center'});var first=linked.querySelector('input');if(first)first.focus();}}\
 function times(root){root.querySelectorAll('time[datetime]').forEach(function(t){var d=new Date(t.getAttribute('datetime'));if(!isNaN(d))t.textContent=d.toLocaleString();});}times(document);\
 /* a folded card you opened stays open across a reload, such as a button's, for this tab */\
 function shelf(id){return 'open:'+location.pathname+':'+id;}\
@@ -584,6 +593,25 @@ fn field(s: &Setting, value: &str, trouble: Option<&str>) -> String {
                 })
                 .collect();
             format!("<fieldset><legend>{}</legend>{radios}</fieldset>{help}", esc(s.label))
+        }
+        // Nothing ticked until it is chosen, and a fixed anchor, so a notification can lead here.
+        Kind::Pick { options, confirm } => {
+            let radios: String = options
+                .iter()
+                .map(|(v, label)| {
+                    let ask = match confirm {
+                        Some((risky, question)) if risky == *v => format!(" data-confirm=\"{}\"", esc(question)),
+                        _ => String::new(),
+                    };
+                    format!(
+                        "<label class=\"row\"><input type=\"radio\" name=\"{key}\" value=\"{}\"{}{ask}> {}</label>",
+                        esc(v),
+                        checked(*v == value),
+                        esc(label)
+                    )
+                })
+                .collect();
+            format!("<fieldset id=\"field-{key}\" data-pick><legend>{}</legend>{radios}</fieldset>{help}", esc(s.label))
         }
         Kind::Parts { options, whole, some } => {
             let ticked: Vec<&str> = crate::setting::split(value).collect();
@@ -1105,6 +1133,33 @@ pub(crate) mod tests {
     /// A radio with nothing in the file, or a value it does not offer, shows its first option ticked:
     /// the default, which is what the code reading it falls back to as well. None ticked would say
     /// "nothing chosen" about a setting that always has an answer.
+    #[test]
+    fn a_pick_ticks_nothing_until_chosen_and_asks_before_its_risky_value() {
+        static PICK: [Setting; 1] = [Setting {
+            key: "guard",
+            label: "Guard",
+            kind: Kind::Pick { options: &[("block", "Block"), ("run", "Run")], confirm: Some(("run", "Really & truly?")) },
+            help: "",
+            group: "Guard",
+            live: true,
+        }];
+        let unset = sections("tok", &Place::General, &PICK, &|_: &Setting| String::new(), None);
+        assert!(!unset.contains("checked"), "{unset}");
+        assert!(unset.contains(r#"<fieldset id="field-guard" data-pick>"#), "a fixed anchor to lead to: {unset}");
+        assert!(unset.contains(r#"<input type="radio" name="guard" value="run" data-confirm="Really &amp; truly?"> Run"#), "{unset}");
+        let chosen = sections("tok", &Place::General, &PICK, &|_: &Setting| "block".into(), None);
+        assert!(chosen.contains(r#"<input type="radio" name="guard" value="block" checked> Block"#), "{chosen}");
+    }
+
+    /// Picking a value that asks first asks, and a No puts the radios back as they were before any save;
+    /// a link to a field scrolls to it and puts the focus in it.
+    #[test]
+    fn the_script_asks_before_a_risky_pick_and_focuses_a_linked_field() {
+        assert!(SITE_SCRIPT.contains("input[data-confirm]") && SITE_SCRIPT.contains("confirm(t.getAttribute('data-confirm'))"));
+        assert!(SITE_SCRIPT.contains("stopImmediatePropagation") && SITE_SCRIPT.contains(",true);"), "before the autosave listener");
+        assert!(SITE_SCRIPT.contains("location.hash.indexOf('#field-')===0") && SITE_SCRIPT.contains(".focus()"));
+    }
+
     #[test]
     fn an_unset_radio_ticks_its_first_option() {
         for unset in ["", "typo"] {

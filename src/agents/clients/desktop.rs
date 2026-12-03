@@ -12,7 +12,8 @@
 //!   * **The starting permission mode is read, not set.** No link parameter or command sets it. A new
 //!     folder starts in `permissions.defaultMode` from managed settings or `~/.claude/settings.json`;
 //!     a project's `.claude/` cannot set `auto` or bypass in Desktop at all. So those two files are
-//!     read, and a launch that would start without asking is refused before the link is opened.
+//!     read, and while the permission guard is on, a launch that would start without asking is refused
+//!     before the link is opened. See `permission`.
 //!
 //! What the docs leave open, and this decides:
 //!
@@ -27,18 +28,13 @@ use std::path::{Path, PathBuf};
 
 use super::{Client, Launch, NewWorktree, Run};
 use crate::agents::dispatch::Trouble;
+use crate::agents::permission;
 
 #[derive(Debug)]
 pub struct ClaudeDesktop;
 
 /// Prompt text in `q` is "truncated to roughly 14,000 characters", per the link's help article.
 const PROMPT_LIMIT: usize = 14_000;
-
-/// The starting modes that still ask before acting. An allowlist, as for Orca, so a mode Desktop adds
-/// later is refused until somebody looks at it. `auto` is out for the same reason as in Orca: it
-/// lets a classifier, not you, decide what runs, and this dispatcher rests on the agent asking you
-/// before it pushes.
-const ASKING: &[&str] = &["default", "acceptEdits", "plan"];
 
 impl Client for ClaudeDesktop {
     fn id(&self) -> &'static str {
@@ -55,7 +51,7 @@ impl Client for ClaudeDesktop {
         "https://claude.com/download"
     }
     fn note(&self) -> &'static str {
-        "Each agent opens as a new Code session in Claude Desktop with its prompt filled in. Confirm the folder and press send: nothing runs until you do. Your default permission mode must ask before acting (Manual, Accept edits or Plan)."
+        "Each agent opens as a new Code session in Claude Desktop with its prompt filled in. Confirm the folder and press send: nothing runs until you do. Your default permission mode must ask before acting (Manual, Accept edits or Plan), unless Permissions below lets agents run in your own mode."
     }
     fn installed(&self) -> Option<bool> {
         Some(!data_roots().is_empty())
@@ -69,9 +65,7 @@ impl Client for ClaudeDesktop {
         Ok(w.path.to_string())
     }
     fn start(&self, l: &Launch, run: &mut Run) -> Result<(), Trouble> {
-        let files = settings_files();
-        let read: Vec<(&str, Option<String>)> = files.iter().map(|(shown, path)| (shown.as_str(), std::fs::read_to_string(path).ok())).collect();
-        start_with(l, run, &read)
+        start_with(l, run, &permission::read_settings())
     }
 }
 
@@ -103,43 +97,13 @@ fn opener() -> (&'static str, &'static [&'static str]) {
     }
 }
 
-/// The settings that decide how a new folder starts, strongest first, as `(how the log names it, path)`.
-fn settings_files() -> Vec<(String, PathBuf)> {
-    let managed = if cfg!(windows) {
-        PathBuf::from(r"C:\Program Files\ClaudeCode\managed-settings.json")
-    } else if cfg!(target_os = "macos") {
-        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
-    } else {
-        PathBuf::from("/etc/claude-code/managed-settings.json")
-    };
-    let mut files = vec![(managed.display().to_string(), managed)];
-    if let Some(home) = dirs::home_dir() {
-        let mine = home.join(".claude").join("settings.json");
-        files.push((mine.display().to_string(), mine));
-    }
-    files
-}
-
-/// The first `permissions.defaultMode` among `settings`, strongest first, as `(mode, where)`. A file
-/// that is missing, not JSON or without the key leaves it to the next.
-fn starting_mode(settings: &[(&str, Option<String>)]) -> Option<(String, String)> {
-    settings.iter().find_map(|(shown, text)| {
-        let value: serde_json::Value = serde_json::from_str(text.as_deref()?).ok()?;
-        let mode = value.get("permissions")?.get("defaultMode")?.as_str()?;
-        Some((mode.to_string(), shown.to_string()))
-    })
-}
-
-/// `start`, with the settings handed in, so a test does not read this machine's.
-fn start_with(l: &Launch, run: &mut Run, settings: &[(&str, Option<String>)]) -> Result<(), Trouble> {
+/// `start`, with Claude's settings handed in, so a test does not read this machine's.
+fn start_with(l: &Launch, run: &mut Run, settings: &[(String, Option<String>)]) -> Result<(), Trouble> {
     // Before anything is opened. No mode set anywhere is Desktop's own default, Manual.
-    if let Some((mode, file)) = starting_mode(settings)
-        && !ASKING.contains(&mode.as_str())
+    if l.guard
+        && let Some(why) = permission::refusal(settings)
     {
-        return Err(Trouble::Setup(format!(
-            "Claude Desktop would start the session in {mode}, set by permissions.defaultMode in {file}, which lets it act \
-             without asking you, so it was not opened. Set it to default, acceptEdits or plan"
-        )));
+        return Err(Trouble::Guarded(format!("Claude Desktop was not opened: {why}")));
     }
     let chars = l.prompt.chars().count();
     if chars > PROMPT_LIMIT {
@@ -232,7 +196,7 @@ mod tests {
     };
 
     fn launch(prompt: &str) -> Launch<'_> {
-        Launch { slug: "pr-1-x", kind: "claude", prompt, worktree: "/w/pr-1-x", place: "/w/pr-1-x" }
+        Launch { slug: "pr-1-x", kind: "claude", prompt, worktree: "/w/pr-1-x", place: "/w/pr-1-x", guard: true }
     }
 
     /// A temporary data folder laid out as Claude Desktop keeps its Code sessions:
@@ -269,23 +233,12 @@ mod tests {
         assert_eq!(link("/w/a-b_c.d~e", ""), "claude://code/new?folder=%2Fw%2Fa-b_c.d~e&q=");
     }
 
-    /// Managed settings win over your own; a project's `.claude/` cannot set `auto` or bypass in
-    /// Claude Desktop at all, so only these two decide how a new folder starts.
-    #[test]
-    fn the_starting_mode_is_managed_first_then_yours() {
-        let mine = Some(r#"{"permissions":{"defaultMode":"auto"}}"#.to_string());
-        let managed = Some(r#"{"permissions":{"defaultMode":"default"}}"#.to_string());
-        assert_eq!(starting_mode(&[("managed", managed), ("mine", mine.clone())]), Some(("default".into(), "managed".into())));
-        assert_eq!(starting_mode(&[("managed", None), ("mine", mine)]), Some(("auto".into(), "mine".into())));
-        assert_eq!(starting_mode(&[("managed", Some("{}".into())), ("mine", Some("not json".into()))]), None);
-    }
-
     /// Asking: the link is opened with the worktree and the prompt, and nothing else is run.
     #[test]
     fn an_asking_setup_opens_the_link() {
         for set in [None, Some(r#"{"permissions":{"defaultMode":"acceptEdits"}}"#.to_string()), Some(r#"{"permissions":{"defaultMode":"plan"}}"#.to_string())] {
             let (mut run, ran) = recorder(|_| Ok(String::new()));
-            assert_eq!(start_with(&launch("Review it"), &mut run, &[("mine", set.clone())]), Ok(()), "{set:?}");
+            assert_eq!(start_with(&launch("Review it"), &mut run, &[("mine".to_string(), set.clone())]), Ok(()), "{set:?}");
             assert_eq!(ran.borrow().as_slice(), [format!("{OPENER} claude://code/new?folder=%2Fw%2Fpr-1-x&q=Review%20it")]);
         }
     }
@@ -297,10 +250,20 @@ mod tests {
         for mode in ["auto", "bypassPermissions", "dontAsk", "somethingNew"] {
             let set = Some(format!(r#"{{"permissions":{{"defaultMode":"{mode}"}}}}"#));
             let (mut run, ran) = recorder(|_| Ok(String::new()));
-            let Err(Trouble::Setup(said)) = start_with(&launch("Review it"), &mut run, &[("/home/me/.claude/settings.json", set)]) else { panic!("{mode}") };
+            let Err(Trouble::Guarded(said)) = start_with(&launch("Review it"), &mut run, &[("/home/me/.claude/settings.json".to_string(), set)]) else { panic!("{mode}") };
             assert!(said.contains(mode) && said.contains("/home/me/.claude/settings.json") && said.contains("defaultMode"), "{said}");
             assert!(ran.borrow().is_empty(), "nothing opened for {mode}");
         }
+    }
+
+    /// With the guard off the link is opened whatever your settings say: you chose your own mode.
+    #[test]
+    fn with_the_guard_off_it_opens_in_your_own_mode() {
+        let set = Some(r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#.to_string());
+        let (mut run, ran) = recorder(|_| Ok(String::new()));
+        assert_eq!(start_with(&Launch { guard: false, ..launch("Review it") }, &mut run, &[("mine".to_string(), set)]), Ok(()));
+        assert_eq!(ran.borrow().len(), 1);
+        assert!(!ClaudeDesktop.sets_mode());
     }
 
     /// Claude Desktop cuts a longer prompt, and an agent given half a prompt does half the job.

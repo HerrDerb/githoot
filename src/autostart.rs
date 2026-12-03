@@ -195,6 +195,15 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Makes `id` an app id Windows shows toasts for, named `name`: `HKCU\Software\Classes\AppUserModelId\<id>`
+/// with its `DisplayName`, what the Windows App SDK writes for an unpackaged app. Per user, no
+/// elevation, and harmless to repeat.
+#[cfg(target_os = "windows")]
+pub fn register_app_id(id: &str, name: &str) -> Result<(), String> {
+    use winapi::um::winnt::KEY_SET_VALUE;
+    Key::create(&format!(r"Software\Classes\AppUserModelId\{id}"), KEY_SET_VALUE)?.set_string("DisplayName", name)
+}
+
 /// An open `HKEY` under `HKEY_CURRENT_USER` that closes itself.
 #[cfg(target_os = "windows")]
 struct Key(winapi::shared::minwindef::HKEY);

@@ -21,6 +21,7 @@
 pub mod clients;
 pub mod dispatch;
 pub mod journal;
+pub mod permission;
 pub mod prompts;
 pub mod sweep;
 
@@ -67,6 +68,12 @@ impl Context {
         self.settings.get(key).map(|v| v.trim()).unwrap_or("")
     }
 
+    /// A declared setting by its full key, trimmed, or `None` when `config.txt` has no line for it: for
+    /// a setting whose "never chosen" means something of its own.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.settings.get(key).map(|v| v.trim())
+    }
+
     /// A flag's current answer: its default until the file says otherwise. `false` for anything else.
     pub fn flag(&self, setting: &Setting) -> bool {
         crate::setting::flag(setting.kind, self.setting(setting.key))
@@ -104,6 +111,9 @@ pub struct Said {
     pub setup: Vec<String>,
     /// A client only you can start, missing, once per client: said on the desktop as well, once.
     pub absent: Vec<String>,
+    /// The permission guard acted while never chosen: `Some(true)` it stopped a start, `Some(false)` it
+    /// set the mode of one. For its one notification.
+    pub guarded: Option<bool>,
     /// What happened, in order, with every program a start ran: for the Agents log. Only a real pass
     /// fills it.
     pub journal: Vec<String>,
@@ -234,6 +244,27 @@ fn notice_once(shown: &mut bool, absent: &[String]) -> Option<String> {
     new
 }
 
+/// Where the guard's notification leads: the Agents page, at the guard's setting.
+fn guard_page() -> String {
+    format!("agents#field-{}", permission::KEY)
+}
+
+/// The permission guard's one notification, the first time ever it `acted` while never chosen. `show`
+/// puts up a notification (title, text, the page a click opens). Answers a line for the log when it
+/// could not be shown, and then it is not remembered, so the next time the guard acts tries again.
+fn notify_guard(dir: &Path, acted: Option<bool>, show: &mut dyn FnMut(&str, &str, &str) -> Result<(), String>) -> Option<String> {
+    let blocked = acted?;
+    if permission::noticed(dir) {
+        return None;
+    }
+    let title = if blocked { "An agent was not started" } else { "An agent was started in a mode that asks" };
+    let text = permission::notice(blocked);
+    match show(title, text, &guard_page()) {
+        Ok(()) => permission::mark_noticed(dir).err().map(|e| format!("{KEY_PREFIX}: could not remember the notification was shown: {e}")),
+        Err(e) => Some(format!("{KEY_PREFIX}: no desktop notification ({e}): {text}")),
+    }
+}
+
 /// One line for the log: `true` for an error, `false` for info.
 type Line = (bool, String);
 
@@ -319,10 +350,12 @@ pub fn start(app_asset_path: PathBuf) {
                 let Ok(mut last) = LAST_COMPLAINT.lock() else { continue };
                 let missing = dispatch::missing(&ctx);
                 let mut absent = Vec::new();
+                let mut guarded = None;
                 let mut journal = Vec::new();
                 let pass = || {
                     let mut out = dispatch::pass(&ctx, &current_batches(), false);
                     absent.clone_from(&out.absent);
+                    guarded = out.guarded;
                     journal = std::mem::take(&mut out.journal);
                     out
                 };
@@ -353,9 +386,12 @@ pub fn start(app_asset_path: PathBuf) {
                     }
                 }
                 if let Some(why) = notice_once(&mut shown, &absent)
-                    && let Err(e) = crate::dialog::notify("An agent is waiting to start", &why)
+                    && let Err(e) = crate::notify::show("An agent is waiting to start", &why, None)
                 {
                     crate::infoln!("agents: no desktop notification: {e}");
+                }
+                if let Some(line) = notify_guard(&ctx.dir, guarded, &mut |title, text, open| crate::notify::show(title, text, Some(open))) {
+                    crate::infoln!("{line}");
                 }
             }
         })
@@ -497,6 +533,32 @@ mod tests {
         assert_eq!(notice_once(&mut shown, &gone), None, "still missing, already said");
         assert_eq!(notice_once(&mut shown, &[]), None, "back: nothing to say");
         assert_eq!(notice_once(&mut shown, &gone), Some("Orca is not running. Open Orca.".to_string()), "missing again is news");
+    }
+
+    /// The guard's notification is shown once ever, leading to the setting: remembered only once it
+    /// was shown, so a desktop that could not show it gets it the next time the guard acts, and said
+    /// in the log meanwhile.
+    #[test]
+    fn the_guard_is_notified_once_ever_leading_to_its_setting() {
+        let dir = std::env::temp_dir().join(format!("githoot-guard-notice-{}", std::process::id())).join("agents");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shown = Vec::new();
+        let mut show = |title: &str, body: &str, open: &str| {
+            shown.push(format!("{title} | {body} | {open}"));
+            Ok(())
+        };
+        assert_eq!(notify_guard(&dir, None, &mut show), None, "nothing acted");
+        assert_eq!(notify_guard(&dir, Some(true), &mut show), None);
+        assert_eq!(notify_guard(&dir, Some(false), &mut show), None, "already shown, ever");
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].contains("not started") && shown[0].ends_with(&format!("agents#field-{}", permission::KEY)), "{shown:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut failing = |_: &str, _: &str, _: &str| Err("only on Linux".to_string());
+        let said = notify_guard(&dir, Some(false), &mut failing).unwrap();
+        assert!(said.contains("only on Linux") && said.contains("asks before"), "{said}");
+        assert!(!permission::noticed(&dir), "not shown, so not remembered");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// A flag nobody set is its default, and only an explicit value moves it. A typo leaves the default

@@ -46,6 +46,8 @@ pub struct Launch<'a> {
     pub worktree: &'a str,
     /// What `reopen` or `create` answered: the Herdr terminal's workspace, the app's worktree path.
     pub place: &'a str,
+    /// Whether the permission guard is on: start in a mode that asks, or refuse. See `permission`.
+    pub guard: bool,
 }
 
 pub trait Client: Sync + std::fmt::Debug {
@@ -68,6 +70,11 @@ pub trait Client: Sync + std::fmt::Debug {
     /// `--version`. `None` asks `tool --version`, as for every program.
     fn installed(&self) -> Option<bool> {
         None
+    }
+    /// Whether it starts the agent with GitHoot's arguments, so the permission guard sets the mode
+    /// rather than reading it and refusing.
+    fn sets_mode(&self) -> bool {
+        false
     }
     /// Before anything is touched for a pull request: make sure the client is there to take it. A client
     /// that can start itself does so here. `Trouble::Setup` when it is not there, so nothing is done for

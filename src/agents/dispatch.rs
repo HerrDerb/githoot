@@ -34,6 +34,7 @@
 //! Its files live in `~/.githoot/agents/`: one state file per bar and the prompts.
 
 use super::clients;
+use super::permission::{self, Guard};
 use super::prompts;
 
 use super::{Batch, Context, Kind, Problem, Said, Setting};
@@ -159,6 +160,8 @@ pub struct Settings {
     pub agent_kind: String,
     /// Where the agent's terminal opens. See `client`.
     pub client: &'static dyn clients::Client,
+    /// The permission guard, as you left it. See `permission`.
+    pub guard: Guard,
     /// Says what it would do and touches nothing, including the state file. What the page's Dry run
     /// button asks for, and never what the runner does.
     pub dry_run: bool,
@@ -745,12 +748,16 @@ pub enum Trouble {
     /// respect, unrecorded and said once, and on top of that a desktop notification, since nothing
     /// happens until you act and the log is not where you would look.
     Absent(String),
+    /// The permission guard stopped it: the agent would start in a mode that does not ask you. Setup
+    /// in every respect, and the first time ever, while the guard was never chosen, a notification
+    /// that leads to the setting.
+    Guarded(String),
 }
 
 impl Trouble {
     fn text(&self) -> &str {
         match self {
-            Trouble::Setup(m) | Trouble::Passing(m) | Trouble::Absent(m) => m,
+            Trouble::Setup(m) | Trouble::Passing(m) | Trouble::Absent(m) | Trouble::Guarded(m) => m,
         }
     }
 }
@@ -776,9 +783,25 @@ pub struct Report {
     pub setup: Vec<String>,
     /// A client only you can start, missing. Also in `setup`, for the log; here for the desktop.
     pub absent: Vec<String>,
+    /// The permission guard acted while it was never chosen: `Some(true)` it stopped a start,
+    /// `Some(false)` it set the mode of one. For the one-off notification. Only a real pass.
+    pub guarded: Option<bool>,
     /// What happened, in order, with every program a start ran: for the Agents log. Said once, never
     /// every pass, and only by a real pass.
     pub journal: Vec<String>,
+}
+
+/// Whether the permission guard acted in a start, for `Report::guarded`: `so_far` and this start's
+/// `result`, with `sets_mode` saying whether the client starts the agent with GitHoot's arguments.
+fn guard_acted(so_far: Option<bool>, guard: Guard, sets_mode: bool, result: &Result<String, Trouble>) -> Option<bool> {
+    if guard != Guard::Unset {
+        return so_far;
+    }
+    match result {
+        Err(Trouble::Guarded(_)) => Some(true),
+        Ok(_) if sets_mode => so_far.or(Some(false)),
+        _ => so_far,
+    }
 }
 
 /// What to fetch and what to start the agent's branch from: the portal's head ref, into a ref of
@@ -892,11 +915,12 @@ fn start(t: &Target, slug: &str, settings: &Settings, template: &str, unsure: &[
         .map_err(|e| Trouble::Passing(format!("could not stop {own} from pushing, so no agent was started: {e}")))?;
 
     let prompt = render_prompt(template, t, &own);
-    let launch = clients::Launch { slug, kind: &settings.agent_kind, prompt: &prompt, worktree: &worktree_str, place: &place };
+    let launch = clients::Launch { slug, kind: &settings.agent_kind, prompt: &prompt, worktree: &worktree_str, place: &place, guard: settings.guard.on() };
     client.start(&launch, &mut run).map_err(|e| match e {
         Trouble::Setup(m) => Trouble::Setup(format!("worktree {worktree_str} is ready on {own}, but {m}")),
         Trouble::Passing(m) => Trouble::Passing(format!("worktree {worktree_str} is ready on {own}, but {m}")),
         Trouble::Absent(m) => Trouble::Absent(format!("worktree {worktree_str} is ready on {own}, but {m}")),
+        Trouble::Guarded(m) => Trouble::Guarded(format!("worktree {worktree_str} is ready on {own}, but {m}")),
     })?;
 
     Ok(format!("started {slug} in {}, on branch {own}", client.name()))
@@ -914,10 +938,18 @@ pub fn hand_over(
     kind: &str,
     pane: &str,
     prompt: &str,
+    agent_args: &[&str],
     herdr: &mut dyn FnMut(&[&str]) -> Result<String, String>,
 ) -> Result<(), Trouble> {
     let by_hand = format!("herdr agent prompt {slug} \"<the {slug} prompt>\"");
-    if let Err(e) = herdr(&["agent", "start", slug, "--kind", kind, "--pane", pane, "--timeout", START_WAIT_MS]) {
+    // The agent's own arguments go after `--`, the one way `herdr agent start` passes them on.
+    let mut start = vec!["agent", "start", slug, "--kind", kind, "--pane", pane, "--timeout", START_WAIT_MS];
+    let passed = if agent_args.is_empty() { String::new() } else { format!(" -- {}", agent_args.join(" ")) };
+    if !agent_args.is_empty() {
+        start.push("--");
+        start.extend_from_slice(agent_args);
+    }
+    if let Err(e) = herdr(&start) {
         // `agent_pane_busy` is Herdr saying the pane's shell has a descendant process, which
         // is a *configuration* answer, not a transient one: the commonest cause is a shell
         // that chain-launches another, such as Git for Windows' `bin\bash.exe` shim around
@@ -928,7 +960,7 @@ pub fn hand_over(
         // Nothing was launched, so there is nothing to wait for.
         if e.contains("agent_pane_busy") {
             return Err(Trouble::Setup(format!(
-                "Herdr would not start the agent in {pane}: {e}. Start it yourself there, or run: herdr agent start {slug} --kind {kind} --pane {pane}"
+                "Herdr would not start the agent in {pane}: {e}. Start it yourself there, or run: herdr agent start {slug} --kind {kind} --pane {pane}{passed}"
             )));
         }
         // Anything else may have launched it anyway. `timeout` and `agent_not_ready` both mean
@@ -937,7 +969,7 @@ pub fn hand_over(
         // an agent in the worktree and leaves it alone. So look before giving up.
         if herdr(&["agent", "get", slug]).is_err() {
             return Err(Trouble::Passing(format!(
-                "Herdr would not start the agent in {pane}: {e}. Start it yourself there, or run: herdr agent start {slug} --kind {kind} --pane {pane}"
+                "Herdr would not start the agent in {pane}: {e}. Start it yourself there, or run: herdr agent start {slug} --kind {kind} --pane {pane}{passed}"
             )));
         }
         herdr(&["agent", "wait", slug, "--until", "idle", "--timeout", READY_WAIT_MS]).map_err(|_| {
@@ -1025,6 +1057,10 @@ pub fn tick(axis: PrAxis, targets: &[Target], settings: &Settings, dir: &Path, t
                     report.journal.extend(steps.iter().map(|s| format!("  {s}")));
                     report.journal.push(format!("{label}: {end}"));
                 };
+                // Only a real pass: a dry run's `Ok` never asked the client.
+                if !settings.dry_run {
+                    report.guarded = guard_acted(report.guarded, settings.guard, settings.client.sets_mode(), &result);
+                }
                 match result {
                     Ok(said) => {
                         next.insert(t.key.clone(), record(Outcome::Started, said.clone()));
@@ -1052,6 +1088,13 @@ pub fn tick(axis: PrAxis, targets: &[Target], settings: &Settings, dir: &Path, t
                         }
                         if !report.absent.contains(&why) {
                             report.absent.push(why);
+                        }
+                    }
+                    // Setup too: nothing happens until you change the mode or let agents run in it.
+                    Err(Trouble::Guarded(why)) => {
+                        report.setup.push(format!("{label}: {why}"));
+                        if !settings.dry_run && wait_for(axis, &t.key, &why) {
+                            tell(format!("waiting: {why}"), &mut report);
                         }
                     }
                     // Recorded as failed: tried again when the pull request changes.
@@ -1107,6 +1150,26 @@ pub static SETTINGS: &[Setting] = &[
         kind: Kind::Choice { options: clients::CHOICES },
         help: "Where each agent's terminal opens. An agent already working a pull request counts in any of them.",
         group: "Client",
+        live: true,
+    },
+    // A pick, not a choice: never chosen is on, and the first time it acts it says so once on the
+    // desktop. Its own section, so a save of another one never chooses it for you.
+    Setting {
+        key: permission::KEY,
+        label: "When an agent would start without asking you",
+        kind: Kind::Pick {
+            options: &[
+                ("block", "Block it: start agents only in a mode that asks before acting"),
+                ("run", "Run it in my own permission mode"),
+            ],
+            confirm: Some((
+                "run",
+                "Agents will start in your own permission mode, auto and bypass included. They may then edit, run \
+                 commands and push without asking you. Let them run like that?",
+            )),
+        },
+        help: "Herdr starts agents in Manual. Orca and Claude Desktop are blocked when your mode would not ask, such as auto or bypass. Run lets every client start agents in your own mode. Not chosen means Block.",
+        group: "Permissions",
         live: true,
     },
     Setting {
@@ -1268,6 +1331,11 @@ pub fn pass(ctx: &Context, batches: &[Batch], dry_run: bool) -> Said {
         out.trouble.extend(report.problems.into_iter().map(|l| format!("[{}] {l}", axis.slug())));
         out.setup.extend(report.setup.into_iter().map(|l| format!("[{}] {l}", axis.slug())));
         out.absent.extend(report.absent.into_iter().filter(|a| !out.absent.contains(a)).collect::<Vec<_>>());
+        // A stop wins over a change, across the bars as within one.
+        out.guarded = match (out.guarded, report.guarded) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (a, b) => a.or(b),
+        };
         out.journal.extend(report.journal.into_iter().map(|l| format!("[{}] {l}", axis.slug())));
         if dry_run && report.looked_at > 0 {
             out.said.push(format!("[{}] {} pull request(s) looked at", axis.slug(), report.looked_at));
@@ -1523,6 +1591,7 @@ pub(super) fn settings_now(ctx: &Context, dry_run: bool) -> Settings {
         // A choice of one for now. Anything else in the file is the first, as every radio reads it.
         agent_kind: AGENTS.iter().find(|(id, _)| *id == ctx.setting("agentsKind")).map_or(AGENTS[0].0, |(id, _)| id).to_string(),
         client: clients::by_id(ctx.setting("agentsClient")),
+        guard: Guard::from_setting(ctx.get(permission::KEY)),
         dry_run,
     }
 }
@@ -1604,6 +1673,25 @@ fn prompts_card(token: &str, prompts: &[prompts::Prompt]) -> String {
 mod tests {
     use super::*;
 
+    /// Only while the guard was never chosen: a stop is said as a stop, a start whose mode the guard
+    /// set as a change, and a stop wins over a change in the same pass. Nothing for a client that only
+    /// reads the mode and started fine, since nothing was changed, nor for anything else that failed.
+    #[test]
+    fn the_guard_is_said_to_have_acted_only_while_it_was_never_chosen() {
+        let stopped = Err(Trouble::Guarded("would start in auto".into()));
+        let started: Result<String, Trouble> = Ok("started".into());
+        assert_eq!(guard_acted(None, Guard::Unset, true, &started), Some(false));
+        assert_eq!(guard_acted(None, Guard::Unset, false, &started), None);
+        assert_eq!(guard_acted(None, Guard::Unset, false, &stopped), Some(true));
+        assert_eq!(guard_acted(Some(true), Guard::Unset, true, &started), Some(true));
+        assert_eq!(guard_acted(Some(false), Guard::Unset, false, &stopped), Some(true));
+        assert_eq!(guard_acted(None, Guard::Unset, true, &Err(Trouble::Passing("fetch failed".into()))), None);
+        for chosen in [Guard::Block, Guard::Run] {
+            assert_eq!(guard_acted(None, chosen, true, &started), None);
+            assert_eq!(guard_acted(None, chosen, false, &stopped), None);
+        }
+    }
+
     fn settings() -> Settings {
         Settings {
             clone_root: PathBuf::from("/d/projects"),
@@ -1611,6 +1699,7 @@ mod tests {
             worktree_root: PathBuf::from("/d/worktrees"),
             agent_kind: "claude".to_string(),
             client: &clients::HerdrTui,
+            guard: Guard::Block,
             dry_run: true,
         }
     }
@@ -2017,6 +2106,17 @@ mod tests {
         assert!(html.contains("Agent permissions"), "Orca's card says what it needs: {html}");
     }
 
+    /// The guard is a pick in a section of its own, so a save elsewhere on the page never chooses it;
+    /// Run asks first, saying that bypass is included.
+    #[test]
+    fn the_permission_guard_is_a_pick_of_its_own_that_asks_before_run() {
+        let guard = SETTINGS.iter().find(|s| s.key == permission::KEY).expect("declared");
+        let Kind::Pick { options, confirm: Some(("run", question)) } = guard.kind else { panic!("{:?}", guard.kind) };
+        assert_eq!(options.iter().map(|(v, _)| *v).collect::<Vec<_>>(), ["block", "run"]);
+        assert!(question.contains("bypass") && question.contains("push"), "{question}");
+        assert_eq!(SETTINGS.iter().filter(|s| s.group == guard.group).count(), 1, "alone in its section");
+    }
+
     /// The app needs `hc`, not `herdr`, and the page names the right one when it is missing.
     #[test]
     fn the_tools_it_needs_follow_the_host() {
@@ -2251,7 +2351,7 @@ mod tests {
     /// Replays `answer` for every `herdr` command `hand_over` runs, and hands back what it ran.
     fn replay(answer: &dyn Fn(&str) -> Result<String, String>) -> (Result<(), Trouble>, Vec<String>) {
         let mut ran = Vec::new();
-        let out = hand_over("pr-1-x", "claude", "w1:p1", "Review it", &mut |args: &[&str]| {
+        let out = hand_over("pr-1-x", "claude", "w1:p1", "Review it", &[], &mut |args: &[&str]| {
             let line = args.join(" ");
             ran.push(line.clone());
             answer(&line)
