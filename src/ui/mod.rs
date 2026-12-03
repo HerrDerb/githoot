@@ -694,7 +694,7 @@ pub fn muted_page(site: &Site, rows: &[MutedRow], now_unix: u64) -> String {
     }
     let unmute = |key: &str, until: u64| {
         format!(
-            "<div class=\"mute\">Muted, back in {} · <form method=\"post\" action=\"/{}/muted\">\
+            "<div class=\"mute\">Muted, back in {} <form method=\"post\" action=\"/{}/muted\">\
              <input type=\"hidden\" name=\"key\" value=\"{}\"><button class=\"link\" type=\"submit\">Unmute</button></form></div>",
             esc(&crate::mute::remaining(until, now_unix)),
             esc(token),
