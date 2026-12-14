@@ -444,6 +444,24 @@ struct GraphQlError {
     path: Option<Vec<serde_json::Value>>,
 }
 
+impl GraphQlError {
+    /// The message and, when GitHub gave one, where it struck (`search.nodes.0.reviewRequests`), so
+    /// the log names the refused field and not only the generic message.
+    fn described(&self) -> String {
+        match self.path.as_deref() {
+            Some(path) if !path.is_empty() => {
+                let at = path
+                    .iter()
+                    .map(|p| p.as_str().map_or_else(|| p.to_string(), str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                format!("{} at {at}", self.message)
+            }
+            _ => self.message.clone(),
+        }
+    }
+}
+
 /// Fields a refusal may cost without costing the poll.
 ///
 /// Every one of them is *display only*: nothing here decides whether a hit counts, so degrading it to
@@ -451,18 +469,22 @@ struct GraphQlError {
 /// so no field the count depends on can drift into being silently non-fatal — the reason it is
 /// spelled out rather than derived is that the opposite mistake, a whole poll failing on one
 /// unreadable field, froze the merge-ready axis from 1.7.0 to 1.10.0.
-const DEGRADABLE_FIELDS: [&str; 4] = ["statusCheckRollup", "author", "title", "repository"];
+///
+/// `requestedReviewer` is a team the GitHub App may not read without the org's "Members: read".
+/// The judges only ever match `User` requests, so a team that drops out costs the card a pending
+/// reviewer and nothing else.
+const DEGRADABLE_FIELDS: [&str; 5] = ["statusCheckRollup", "author", "title", "repository", "requestedReviewer"];
 
 /// Whether `error` costs one hit one field rather than the whole poll.
 ///
-/// True only when the path both descends into an individual search hit (`search`, `nodes`, an index)
-/// **and** ends at a named degradable field. A refusal at `search` or `search.nodes` is the whole page
+/// True only when the path both descends into an individual search hit (`search` or `also`, `nodes`,
+/// an index) **and** ends at a named degradable field. A refusal at `search` or `search.nodes` is the whole page
 /// being denied, and an error with no path at all cannot be attributed to any hit — both stay fatal,
 /// because reporting a confident zero is the one thing this module refuses to do.
 fn is_degradable(error: &GraphQlError) -> bool {
     let Some(path) = error.path.as_deref() else { return false };
     let [first, second, third, rest @ ..] = path else { return false };
-    if first.as_str() != Some("search") || second.as_str() != Some("nodes") || !third.is_number() {
+    if !matches!(first.as_str(), Some("search" | "also")) || second.as_str() != Some("nodes") || !third.is_number() {
         return false;
     }
     rest.last().and_then(|s| s.as_str()).is_some_and(|f| DEGRADABLE_FIELDS.contains(&f))
@@ -903,7 +925,7 @@ fn parse_reviewed(body: &str, keep: impl Fn(&PullRequestNode) -> bool) -> Result
     let (degradable, fatal): (Vec<_>, Vec<_>) =
         response.errors.iter().partition(|e| is_degradable(e));
     if !fatal.is_empty() {
-        let joined = fatal.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
+        let joined = fatal.iter().map(|e| e.described()).collect::<Vec<_>>().join("; ");
         return Err(format!("GraphQL reported an error: {joined}"));
     }
     if !degradable.is_empty() {
@@ -2549,6 +2571,42 @@ mod tests {
             approved_resp(StatusCode::OK, &headers(&[]), body, 0),
             PollResult::Transient(_)
         ));
+    }
+
+    /// A team asked to review cannot be read without the org's "Members: read", which the GitHub App
+    /// does not have. On QUMEA/cloud-iac-hub#825 (team `cloud-admins`) that refusal froze the amber and
+    /// green bars for as long as the request stood. It costs the team its place among the pending
+    /// reviewers, not the poll, in the main search and the `also` one alike.
+    #[test]
+    fn a_team_reviewer_the_app_cannot_read_degrades_to_no_reviewer() {
+        for root in ["search", "also"] {
+            let body = with_errors(
+                &[rich_hit("https://github.com/o/r/pull/1", 1, "t", "o/r", "a", "null")],
+                &format!(
+                    r#"{{"type":"FORBIDDEN","path":["{root}","nodes",0,"reviewRequests","nodes",0,"requestedReviewer"],"message":"Resource not accessible by integration"}}"#
+                ),
+            );
+            match approved_resp(StatusCode::OK, &headers(&[]), &body, 0) {
+                PollResult::Fresh { count, .. } => assert_eq!(count, Some(1), "{root}: the hit still counts"),
+                other => panic!("{root}: expected Fresh, got {other:?}"),
+            }
+        }
+    }
+
+    /// A fatal error says where it struck, so the log names the field GitHub refused and not only
+    /// GitHub's generic "Resource not accessible by integration".
+    #[test]
+    fn a_fatal_error_names_its_path() {
+        let body = with_errors(
+            &[rich_hit("https://github.com/o/r/pull/1", 1, "t", "o/r", "a", "null")],
+            r#"{"type":"FORBIDDEN","path":["search","nodes",0,"latestOpinionatedReviews"],"message":"nope"}"#,
+        );
+        match approved_resp(StatusCode::OK, &headers(&[]), &body, 0) {
+            PollResult::Transient(why) => {
+                assert!(why.contains("nope at search.nodes.0.latestOpinionatedReviews"), "{why}")
+            }
+            other => panic!("expected Transient, got {other:?}"),
+        }
     }
 
     /// An error naming a field nobody allowed to degrade stays fatal, so the tolerance cannot quietly
