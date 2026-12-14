@@ -335,7 +335,8 @@ white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dim)}\
 .tag{font-size:.8rem;line-height:1.3;padding:.08rem .45rem;border-radius:4px;font-weight:500}\
 .tag-ok{background:color-mix(in srgb,var(--ok) 18%,transparent);color:var(--ok)}\
 .tag-no{background:color-mix(in srgb,var(--bad) 18%,transparent);color:var(--bad)}\
-label:has(>input[name=agentsDeleteMerged])::after,label:has(>input[name=agentsClient][value=orca])::after{content:'Experimental';\
+label:has(>input[name=agentsDeleteMerged])::after,label:has(>input[name=agentsClient][value=orca])::after,\
+label:has(>input[name=agentsClient][value=claude-desktop])::after{content:'Experimental';\
 font-size:.8rem;font-weight:400;color:var(--warn);margin-left:.5rem}\
 details.fold>summary{display:flex;align-items:baseline;gap:.8rem;cursor:pointer;list-style:none}\
 details.fold>summary::-webkit-details-marker{display:none}\
@@ -1566,6 +1567,9 @@ mod tests {
         assert!(STYLESHEET.contains(orca), "{orca}");
         assert!(STYLESHEET.contains("content:'Experimental'"));
         assert!(crate::agents::clients::CHOICES.iter().any(|(v, _)| *v == "orca"), "the option it picks exists");
+        let desktop = "label:has(>input[name=agentsClient][value=claude-desktop])::after";
+        assert!(STYLESHEET.contains(desktop), "{desktop}");
+        assert!(crate::agents::clients::CHOICES.iter().any(|(v, _)| *v == "claude-desktop"), "the option it picks exists");
         assert!(crate::agents::dispatch::SETTINGS.iter().any(|s| s.key == "agentsClient"), "the radio it picks exists");
     }
 

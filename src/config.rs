@@ -1650,6 +1650,8 @@ mod tests {
         assert_eq!(values.get("agentsClient"), Some(&"herdr"));
         assert_eq!(values.get("agentsKind"), Some(&"claude"));
         assert_eq!(values.get("agentsCloneRoot"), Some(&""));
+        // A pick has no default, so a fresh file has not chosen it for you either.
+        assert_eq!(values.get(crate::agents::permission::KEY), Some(&""));
         assert!(!from(&text).agents_enabled(), "switched on by nobody means off");
         assert!(!text.contains("integration."), "the old namespace is gone from a fresh file");
     }

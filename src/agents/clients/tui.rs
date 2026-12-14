@@ -9,6 +9,7 @@
 
 use super::{Client, Launch, NewWorktree, Run};
 use crate::agents::dispatch::{hand_over, json_string, Trouble};
+use crate::agents::permission;
 
 #[derive(Debug)]
 pub struct HerdrTui;
@@ -25,6 +26,10 @@ impl Client for HerdrTui {
     }
     fn install_url(&self) -> &'static str {
         "https://herdr.dev/docs/install/"
+    }
+    /// `herdr agent start` passes everything after `--` to the agent.
+    fn sets_mode(&self) -> bool {
+        true
     }
     fn note(&self) -> &'static str {
         "Each agent opens as a workspace of its own in the Herdr you have running in a terminal."
@@ -69,7 +74,7 @@ impl Client for HerdrTui {
         let panes = run("herdr", &["pane", "list", "--workspace", l.place])
             .map_err(|e| Trouble::Passing(format!("could not list panes: {e}")))?;
         let pane = json_string(&panes, "pane_id").ok_or_else(|| Trouble::Passing(format!("no pane in {}", l.place)))?;
-        hand_over(l.slug, l.kind, &pane, l.prompt, &mut |args| run("herdr", args))
+        hand_over(l.slug, l.kind, &pane, l.prompt, if l.guard { &permission::FLAG } else { &[] }, &mut |args| run("herdr", args))
     }
 
     /// The workspace GitHoot opened for the worktree, found by its path the way `reopen` finds it.
@@ -124,7 +129,7 @@ mod tests {
         let w = NewWorktree { clone: "/p/x", path: "/w/pr-1-x", branch: "githoot/pr-1-x", base: "refs/githoot-pr/pr-1-x", slug: "pr-1-x" };
         let place = HerdrTui.create(&w, &mut run).unwrap();
         assert_eq!(place, "w7");
-        let l = Launch { slug: "pr-1-x", kind: "claude", prompt: "Review it", worktree: "/w/pr-1-x", place: &place };
+        let l = Launch { slug: "pr-1-x", kind: "claude", prompt: "Review it", worktree: "/w/pr-1-x", place: &place, guard: true };
         assert_eq!(HerdrTui.start(&l, &mut run), Ok(()));
         let ran = ran.borrow();
         assert_eq!(
@@ -133,6 +138,22 @@ mod tests {
         );
         assert_eq!(ran[1], "herdr pane list --workspace w7");
         assert!(ran[2].starts_with("herdr agent start pr-1-x --kind claude --pane w7:p1"), "{ran:?}");
+        assert!(ran[2].ends_with(" -- --permission-mode default"), "the guard sets the mode: {ran:?}");
+        assert!(HerdrTui.sets_mode());
+    }
+
+    /// With the guard off nothing is passed to the agent, so your own settings decide the mode.
+    #[test]
+    fn with_the_guard_off_your_own_mode_decides() {
+        let (mut run, ran) = recorder(|line| match line {
+            l if l.starts_with("herdr pane list") => Ok(r#"{"result":{"panes":[{"pane_id":"w7:p1"}]}}"#.into()),
+            _ => Ok(String::new()),
+        });
+        let l = Launch { slug: "pr-1-x", kind: "claude", prompt: "Review it", worktree: "/w/pr-1-x", place: "w7", guard: false };
+        assert_eq!(HerdrTui.start(&l, &mut run), Ok(()));
+        let ran = ran.borrow();
+        let start = ran.iter().find(|l| l.starts_with("herdr agent start")).unwrap();
+        assert!(!start.contains("--permission-mode") && !start.contains(" -- "), "{start}");
     }
 
     /// A worktree Herdr still knows is reopened, not recycled.

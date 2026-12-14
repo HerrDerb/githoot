@@ -44,6 +44,10 @@ pub enum Kind {
     Step { default_on: bool, otherwise: &'static str },
     /// Exactly one of `options`, as radio buttons: `(value, label)`. The first is the default.
     Choice { options: &'static [(&'static str, &'static str)] },
+    /// One of `options`, as radio buttons, with no default: nothing is ticked and the file holds
+    /// nothing until you choose, because "never chosen" means something of its own. `confirm` is a
+    /// value and the question the page asks before it takes that value.
+    Pick { options: &'static [(&'static str, &'static str)], confirm: Option<(&'static str, &'static str)> },
     /// A subset of `options` where empty means "all of it", stored comma-separated, shown as a choice
     /// between `whole` and `some` with the boxes under `some`. An unticked list that silently meant
     /// everything was a rule you could only learn from the help text.
@@ -64,7 +68,7 @@ pub fn check(setting: &Setting, value: &str) -> Result<(), String> {
     let ok = match setting.kind {
         Kind::Text { .. } | Kind::Folder { .. } => true,
         Kind::Flag { .. } | Kind::Step { .. } => matches!(value, "on" | "off"),
-        Kind::Choice { options } => options.iter().any(|(v, _)| *v == value),
+        Kind::Choice { options } | Kind::Pick { options, .. } => options.iter().any(|(v, _)| *v == value),
         Kind::Parts { options, .. } => split(value).all(|part| options.contains(&part)),
         Kind::Logins { .. } => split(value).all(is_login),
     };
@@ -136,7 +140,7 @@ pub fn from_form(settings: &[&Setting], form: &crate::serve::Form) -> Vec<(&'sta
                 Some((s.key, ticked.join(", ")))
             }
             Kind::Logins { .. } => form.get(s.key).map(|v| (s.key, tidy_logins(v))),
-            Kind::Text { .. } | Kind::Folder { .. } | Kind::Choice { .. } => form.get(s.key).map(|v| (s.key, v.trim().to_string())),
+            Kind::Text { .. } | Kind::Folder { .. } | Kind::Choice { .. } | Kind::Pick { .. } => form.get(s.key).map(|v| (s.key, v.trim().to_string())),
         })
         .collect()
 }
@@ -214,6 +218,18 @@ mod tests {
         );
         let got = from_form(&all, &form("root=+%2Fsrc+"));
         assert!(got.contains(&("root", "/src".to_string())) && got.contains(&("parts", String::new())));
+    }
+
+    static PICK: Setting = s("guard", Kind::Pick { options: &[("block", "Block"), ("run", "Run")], confirm: Some(("run", "Sure?")) }, "Guard");
+
+    /// A pick holds one of its values, or nothing until you choose; a form with none of its radios
+    /// ticked leaves it alone rather than choosing for you.
+    #[test]
+    fn a_pick_holds_one_of_its_values_and_is_not_chosen_for_you() {
+        assert!(check(&PICK, "run").is_ok() && check(&PICK, "block").is_ok());
+        assert!(check(&PICK, "").is_err() && check(&PICK, "maybe").is_err());
+        assert_eq!(from_form(&[&PICK], &form("guard=run")), [("guard", "run".to_string())]);
+        assert_eq!(from_form(&[&PICK], &form("other=x")), [], "nothing ticked is left alone");
     }
 
     /// A folder is text with a Browse button: stored, checked and read off a form exactly as text is.

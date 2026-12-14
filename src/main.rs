@@ -12,6 +12,7 @@ mod icons;
 mod agents;
 mod log;
 mod mute;
+mod notify;
 mod overview;
 mod page;
 mod portal;
@@ -614,6 +615,8 @@ fn main() {
     // The only thread that acts rather than reads. Always started, on or not: it reads config.txt on
     // every pass, which is what lets switching Agents on take effect without a restart. Brings
     // unedited prompts up to date first.
+    // On this, the main thread, before the event loop: what a click on a notification needs.
+    notify::prepare();
     agents::start(app_asset_path.clone());
 
     indicator.set_menu(&mut menu);
@@ -1654,6 +1657,8 @@ fn main() {
     // The only thread that acts rather than reads. Always started, on or not: it reads config.txt on
     // every pass, which is what lets switching Agents on take effect without a restart. Brings
     // unedited prompts up to date first.
+    // On this, the main thread, before the event loop: what a click on a notification needs.
+    notify::prepare();
     agents::start(app_asset_path.clone());
 
     let mut app = App {

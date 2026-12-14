@@ -783,6 +783,13 @@ fn open_site(place: &crate::ui::Place) -> bool {
     open_path(&place.path())
 }
 
+/// Opens one of this server's pages by its path after the token, `#fragment` included, for a click
+/// on a desktop notification: the notification carries only the path, and the URL with its token is
+/// made here, at click time.
+pub fn open_page(path: &str) -> bool {
+    open_path(path)
+}
+
 /// Opens one of this server's pages by its path after the token, binding the listener if need be.
 fn open_path(path: &str) -> bool {
     match SERVER.get_or_init(start).as_ref() {
