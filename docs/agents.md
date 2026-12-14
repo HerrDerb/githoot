@@ -32,8 +32,10 @@ Agents is switched on for (all but **approved**, by default; see [Settings](#set
 **It works the same for every portal and asks no forge anything to start an agent.** What is in a bar comes from
 GitHoot's own poll, who is already working from the clients, and the checkout from git: each portal says
 which ref holds a pull request's head on the base repository (`refs/pull/<n>/head` on GitHub,
-`refs/merge-requests/<iid>/head` on GitLab), and both forges publish that ref for forks too. A portal
-added later gets agents by saying the same.
+`refs/merge-requests/<iid>/head` on GitLab), and both forges publish that ref for forks too. The ref is
+only on the base repository, so it is fetched from the clone's remote that points there (`origin` first),
+or straight from the base repository's URL when your clone is of your fork. A portal added later gets
+agents by saying the same.
 
 Agents are no longer nudged when someone comments after they started. That needed a forge tool to
 read comments, which is exactly what GitHoot no longer does; an agent you want to re-read something,
