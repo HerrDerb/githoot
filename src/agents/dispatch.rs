@@ -799,6 +799,57 @@ pub fn fetch_plan(t: &Target, slug: &str) -> Result<(String, String), Trouble> {
     Ok((format!("+{head}:{fetched}"), fetched))
 }
 
+/// Where the head ref is fetched from, given the clone's `git remote -v`: the remote that is the base
+/// repository, else the base repository's URL itself. The head ref is on the base repository only, so
+/// a clone whose `origin` is your fork cannot serve it.
+pub fn fetch_source(t: &Target, remotes: &str) -> String {
+    // The base repository's URL is the pull request's web URL up to the project path, which also
+    // keeps the path prefix of a GitLab served under one.
+    let Some(base) = base_url(&t.url, &t.repo) else { return "origin".to_string() };
+    let want = repo_key(&base);
+    let names: Vec<&str> = remotes
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let (name, url) = (parts.next()?, parts.next()?);
+            (repo_key(url) == want).then_some(name)
+        })
+        .collect();
+    match names.iter().find(|n| **n == "origin").or(names.first()) {
+        Some(name) => name.to_string(),
+        None => format!("{base}.git"),
+    }
+}
+
+/// `https://host/prefix/owner/repo` from a pull request's web URL and its `owner/repo`.
+fn base_url(web: &str, repo: &str) -> Option<String> {
+    if !(web.starts_with("https://") || web.starts_with("http://")) || repo.is_empty() {
+        return None;
+    }
+    let lower = web.to_ascii_lowercase();
+    let needle = format!("/{}", repo.to_ascii_lowercase());
+    let at = lower.match_indices(&needle).map(|(i, _)| i).find(|&i| {
+        let end = i + needle.len();
+        lower.len() == end || lower[end..].starts_with('/')
+    })?;
+    Some(web[..at + needle.len()].to_string())
+}
+
+/// `host/owner/repo`, lowercased, for comparing a remote URL with the base repository whatever the
+/// scheme: `https://host/o/r.git`, `ssh://git@host/o/r` and `git@host:o/r.git` are one repository.
+fn repo_key(url: &str) -> String {
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest.to_string(),
+        // scp-like `user@host:path`.
+        None => url.replacen(':', "/", 1),
+    };
+    let rest = rest.split_once('@').map_or(rest.as_str(), |(_, r)| r);
+    // An SSH port is not part of which repository it is.
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.split_once(':').map_or(host, |(h, _)| h);
+    format!("{host}/{}", path.trim_end_matches('/').trim_end_matches(".git")).to_ascii_lowercase()
+}
+
 /// The config that makes the agent's branch push nowhere: a push remote that does not exist, so a
 /// plain `git push` (or `git push -u`) fails with "'githoot-no-push' does not appear to be a git
 /// repository" instead of publishing. Not having an upstream is not enough on its own: with
@@ -845,8 +896,10 @@ fn start(t: &Target, slug: &str, settings: &Settings, template: &str, unsure: &[
     }
     let mut run = |exe: &str, args: &[&str]| output(exe, args);
 
-    output("git", &["-C", &clone_str, "fetch", "--quiet", "origin", &refspec])
-        .map_err(|e| Trouble::Passing(format!("could not fetch {head}: {e}")))?;
+    let remotes = output("git", &["-C", &clone_str, "remote", "-v"]).unwrap_or_default();
+    let source = fetch_source(t, &remotes);
+    output("git", &["-C", &clone_str, "fetch", "--quiet", &source, &refspec])
+        .map_err(|e| Trouble::Passing(format!("could not fetch {head} from {source}: {e}")))?;
 
     // The client first, before any worktree is reused, recycled or made: one that is not there yet would
     // otherwise turn a missing server into a failed start, recorded against the pull request.
@@ -1958,6 +2011,36 @@ mod tests {
             Err(Trouble::Passing(why)) => assert!(why.contains("no ref"), "{why}"),
             other => panic!("a portal without a head ref cannot be checked out: {other:?}"),
         }
+    }
+
+    /// The head ref lives on the base repository only. A clone whose `origin` is your fork has no
+    /// `refs/merge-requests/<iid>/head` there (glitchtip/glitchtip-backend!2713 from a clone of
+    /// truuba/glitchtip-backend), so the fetch goes to the remote that is the base repository, and
+    /// straight to its URL when no remote is.
+    #[test]
+    fn the_head_ref_is_fetched_from_the_base_repository_not_from_a_fork() {
+        let mut t = target(Some("refs/merge-requests/2713/head"), None);
+        t.repo = "glitchtip/glitchtip-backend".into();
+        t.url = "https://gitlab.com/glitchtip/glitchtip-backend/-/merge_requests/2713".into();
+
+        let fork = "origin\thttps://gitlab.com/truuba/glitchtip-backend.git (fetch)\n\
+                    origin\thttps://gitlab.com/truuba/glitchtip-backend.git (push)\n";
+        assert_eq!(fetch_source(&t, fork), "https://gitlab.com/glitchtip/glitchtip-backend.git");
+
+        let with_upstream = format!("{fork}upstream\tgit@gitlab.com:Glitchtip/glitchtip-backend.git (fetch)\n");
+        assert_eq!(fetch_source(&t, &with_upstream), "upstream");
+
+        let base = "origin\tssh://git@gitlab.com/glitchtip/glitchtip-backend (fetch)\n\
+                    mine\thttps://gitlab.com/truuba/glitchtip-backend.git (fetch)\n";
+        assert_eq!(fetch_source(&t, base), "origin", "the base repository's own clone keeps origin");
+
+        // A self-hosted GitLab under a path: the base URL is what precedes the project in the web URL.
+        t.url = "https://git.example.com/gitlab/glitchtip/glitchtip-backend/-/merge_requests/2713".into();
+        assert_eq!(fetch_source(&t, fork), "https://git.example.com/gitlab/glitchtip/glitchtip-backend.git");
+
+        // Nothing to go on: origin, as before.
+        t.url = "not a url".into();
+        assert_eq!(fetch_source(&t, fork), "origin");
     }
 
     /// The agent's branch pushes nowhere: its push remote is one that does not exist, so a plain
