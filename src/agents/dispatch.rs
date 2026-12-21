@@ -24,7 +24,8 @@
 //!   * GitHoot's own token stays read-only and is never handed to anything. The agent reads the
 //!     diff and the comments itself, with the forge's own tool (`gh`, `glab`), under your credential.
 //!   * The prompts are files you own, and clearing one restores the shipped default.
-//!   * The agent works on a branch of its own, `githoot/<slug>`, never the pull request's.
+//!   * The agent works on a branch of its own, `githoot/<slug>`, never the pull request's. Unless
+//!     you opt in to "Use existing branch checkout": see `existing_checkout`.
 //!
 //! **An agent is started by a pull request arriving in a bar, and by nothing else**, and a dispatch
 //! asks no forge anything: the bars come from GitHoot, who is working from the clients, and the
@@ -159,6 +160,9 @@ pub struct Settings {
     pub agent_kind: String,
     /// Where the agent's terminal opens. See `client`.
     pub client: &'static dyn clients::Client,
+    /// Start the agent in your own checkout of the pull request's branch when it is idle. See
+    /// `existing_checkout`.
+    pub use_checkout: bool,
     /// Says what it would do and touches nothing, including the state file. What the page's Dry run
     /// button asks for, and never what the runner does.
     pub dry_run: bool,
@@ -683,6 +687,76 @@ pub(crate) fn fold(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
+/// Whether somebody is working this pull request: an agent in its own worktree, as `agent_in` says,
+/// or one named after it anywhere. The second is where an agent started in your own checkout stands.
+pub fn claim(agents: &[(String, String)], worktree: &Path, slug: &str) -> Option<String> {
+    agent_in(agents, worktree).or_else(|| agents.iter().find(|(_, name)| name == slug).map(|(_, name)| name.clone()))
+}
+
+// ── Use existing branch checkout ─────────────────────────────────────────────
+//
+// Opt-in (`agentsUseCheckout`), and only for a client that starts an agent in any folder. When the
+// pull request's branch is already checked out in a worktree of yours, and that worktree is idle, the
+// agent opens there in a new terminal instead of in a worktree of its own. It works on your branch, so
+// no push guard is set. Your checkout is never recycled or deleted: nothing here removes a worktree.
+
+/// Said in the start's line, and read back by the page to tell where a closed agent ran.
+pub const CHECKOUT_MARK: &str = "in your checkout at ";
+
+/// The setting that switches it on.
+pub const USE_CHECKOUT_KEY: &str = "agentsUseCheckout";
+
+/// The worktree that has `branch` checked out, and its HEAD, from `git worktree list --porcelain`.
+pub fn checkout_of(porcelain: &str, branch: &str) -> Option<(String, String)> {
+    let want = format!("branch refs/heads/{branch}");
+    porcelain.replace("\r\n", "\n").split("\n\n").find_map(|block| {
+        let lines: Vec<&str> = block.lines().map(str::trim_end).collect();
+        if !lines.contains(&want.as_str()) {
+            return None;
+        }
+        let path = lines.iter().find_map(|l| l.strip_prefix("worktree "))?;
+        let head = lines.iter().find_map(|l| l.strip_prefix("HEAD "))?;
+        Some((path.to_string(), head.to_string()))
+    })
+}
+
+/// What became of looking for your checkout of the pull request's branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checkout {
+    /// The branch is not checked out anywhere.
+    None,
+    /// Checked out at this path, but not idle, for the reason given.
+    Busy(String, String),
+    /// Checked out at this path and idle: the agent starts there.
+    Ready(String),
+}
+
+/// Your checkout of `branch`, and whether it is idle: at the pull request's head (`base`, already
+/// fetched), no agent of any client in it, every client answered, nothing uncommitted. The name alone
+/// is not enough, since a fork's branch can share it with an unrelated one of yours; the head commit
+/// settles which it is.
+pub fn existing_checkout(clone: &str, branch: &str, base: &str, inventory: &clients::Inventory, run: &mut clients::Run) -> Checkout {
+    let Ok(list) = run("git", &["-C", clone, "worktree", "list", "--porcelain"]) else { return Checkout::None };
+    let Some((path, head)) = checkout_of(&list, branch) else { return Checkout::None };
+    let why = match run("git", &["-C", clone, "rev-parse", base]) {
+        Ok(want) if want.trim() != head.trim() => Some("it is not at the pull request's head".to_string()),
+        Ok(_) => None,
+        Err(e) => Some(format!("could not read the pull request's head: {e}")),
+    };
+    let why = why
+        .or_else(|| agent_in(&inventory.agents, Path::new(&path)).map(|who| format!("agent {who} is in it")))
+        .or_else(|| inventory.unsure.first().map(|e| format!("{e}, so nobody can say whether an agent is in it")))
+        .or_else(|| match run("git", &["-C", &path, "status", "--porcelain"]) {
+            Ok(status) if status.trim().is_empty() => None,
+            Ok(_) => Some("it has uncommitted changes".to_string()),
+            Err(e) => Some(format!("could not read its status: {e}")),
+        });
+    match why {
+        Some(why) => Checkout::Busy(path, why),
+        None => Checkout::Ready(path),
+    }
+}
+
 // ── Doing it ─────────────────────────────────────────────────────────────────
 
 /// Pulls `"key":"value"` out of a JSON answer without taking a parser dependency for it.
@@ -865,7 +939,7 @@ pub fn push_guard(slug: &str) -> (String, String) {
 /// Returns the line to log either way. Nothing here is retried inside a pass: by the rule at the
 /// top of the module the version is recorded as looked at whatever happened, and the retry that
 /// can actually go differently is the one that comes when the pull request changes.
-fn start(t: &Target, slug: &str, settings: &Settings, template: &str, unsure: &[String]) -> Result<String, Trouble> {
+fn start(t: &Target, slug: &str, settings: &Settings, template: &str, inventory: &clients::Inventory) -> Result<String, Trouble> {
     let clone = settings.clone_of(&t.repo);
     if !clone.join(".git").exists() {
         // Not recorded, so that correcting `agentsCloneRoot` takes effect on the next
@@ -886,10 +960,14 @@ fn start(t: &Target, slug: &str, settings: &Settings, template: &str, unsure: &[
     let own = format!("githoot/{slug}");
 
     let client = settings.client;
+    let checkout_branch = t.branch.as_deref().filter(|_| settings.use_checkout && client.adopts_checkouts());
     if settings.dry_run {
+        let or_checkout = checkout_branch
+            .map(|b| format!(", unless your checkout of {b} is idle at the pull request's head, which it would start in instead"))
+            .unwrap_or_default();
         return Ok(format!(
             "would fetch {head} into {clone_str}, cut {own} from it with pushes disabled, \
-             open a worktree at {worktree_str} and start a {} agent in {}",
+             open a worktree at {worktree_str} and start a {} agent in {}{or_checkout}",
             settings.agent_kind,
             client.name()
         ));
@@ -905,6 +983,26 @@ fn start(t: &Target, slug: &str, settings: &Settings, template: &str, unsure: &[
     // otherwise turn a missing server into a failed start, recorded against the pull request.
     client.ready(&mut run)?;
 
+    // Your own checkout of the branch, when that is switched on and it is idle. Busy falls back to the
+    // own worktree below, and the line says why.
+    let mut passed_over = String::new();
+    if let Some(branch) = checkout_branch {
+        match existing_checkout(&clone_str, branch, &base, inventory, &mut run) {
+            Checkout::Ready(path) => {
+                let prompt = render_prompt(template, t, branch);
+                let launch = clients::Launch { slug, kind: &settings.agent_kind, prompt: &prompt, worktree: &path, place: &path };
+                client.start(&launch, &mut run).map_err(|e| match e {
+                    Trouble::Setup(m) => Trouble::Setup(format!("your checkout at {path} is idle, but {m}")),
+                    Trouble::Passing(m) => Trouble::Passing(format!("your checkout at {path} is idle, but {m}")),
+                    Trouble::Absent(m) => Trouble::Absent(format!("your checkout at {path} is idle, but {m}")),
+                })?;
+                return Ok(format!("started {slug} in {}, {CHECKOUT_MARK}{path}", client.name()));
+            }
+            Checkout::Busy(path, why) => passed_over = format!(" (not in your checkout at {path}: {why})"),
+            Checkout::None => {}
+        }
+    }
+
     // A worktree already on disk with nobody reported in it. Reuse it if the client still knows it;
     // recycle it only if every client answered and nothing would be lost. A worktree holding work is
     // yours to look at.
@@ -912,7 +1010,7 @@ fn start(t: &Target, slug: &str, settings: &Settings, template: &str, unsure: &[
     if worktree.exists() {
         place = client.reopen(&worktree_str, &mut run).unwrap_or_default();
         if place.is_empty() {
-            may_recycle(&worktree_str, unsure)?;
+            may_recycle(&worktree_str, &inventory.unsure)?;
             let dirty = output("git", &["-C", &worktree_str, "status", "--porcelain"]).unwrap_or_default();
             let ahead = output("git", &["-C", &worktree_str, "rev-list", "--count", &format!("{base}..HEAD")])
                 .unwrap_or_else(|_| "1".to_string());
@@ -949,7 +1047,7 @@ fn start(t: &Target, slug: &str, settings: &Settings, template: &str, unsure: &[
         Trouble::Absent(m) => Trouble::Absent(format!("worktree {worktree_str} is ready on {own}, but {m}")),
     })?;
 
-    Ok(format!("started {slug} in {}, on branch {own}", client.name()))
+    Ok(format!("started {slug} in {}, on branch {own}{passed_over}", client.name()))
 }
 
 /// The last hop: start the agent in `pane` and give it its prompt. `herdr` runs one `herdr` command
@@ -1021,7 +1119,7 @@ const PROMPT_WAIT_MS: &str = "30000";
 pub fn tick(axis: PrAxis, targets: &[Target], settings: &Settings, dir: &Path, template: &str) -> Report {
     let mut report = Report::default();
     let inventory = live_agents();
-    let agents = inventory.agents;
+    let agents = &inventory.agents;
     let mut previous = read_state(dir, axis);
     let mut next = std::collections::BTreeMap::new();
     let now = crate::mute::unix_now();
@@ -1036,7 +1134,7 @@ pub fn tick(axis: PrAxis, targets: &[Target], settings: &Settings, dir: &Path, t
         let label = format!("{}#{}", t.repo, t.number);
         let prev = previous.get(&t.key);
         let slug = slug(&t.repo, t.number);
-        let live = agent_in(&agents, &settings.worktree(&slug));
+        let live = claim(agents, &settings.worktree(&slug), &slug);
         let record = |outcome, note: String| Handled { updated: t.updated.clone(), outcome, at: now, note };
         match decide(prev, &t.updated, live.as_deref()) {
             Action::AlreadySeen => {
@@ -1060,9 +1158,9 @@ pub fn tick(axis: PrAxis, targets: &[Target], settings: &Settings, dir: &Path, t
             }
             Action::Start => {
                 let (result, steps) = if settings.dry_run {
-                    (start(t, &slug, settings, template, &inventory.unsure), Vec::new())
+                    (start(t, &slug, settings, template, &inventory), Vec::new())
                 } else {
-                    traced(|| start(t, &slug, settings, template, &inventory.unsure))
+                    traced(|| start(t, &slug, settings, template, &inventory))
                 };
                 // The header and the programs it ran, ahead of what came of it. Not for a start that
                 // waits on the same thing as last pass: that would be the same lines every pass.
@@ -1206,6 +1304,14 @@ pub static SETTINGS: &[Setting] = &[
         label: WORKTREE_ROOT_LABEL,
         kind: Kind::Folder { placeholder: "~/worktrees" },
         help: "Where the worktree for each pull request goes, named githoot/pr-<number>-<repo>. Empty means ~/worktrees.",
+        group: "Folders",
+        live: true,
+    },
+    Setting {
+        key: USE_CHECKOUT_KEY,
+        label: "Use existing branch checkout",
+        kind: Kind::Flag { default_on: false },
+        help: "When the pull request's branch is already checked out in a worktree of yours, the agent opens there in a new terminal instead of in a worktree of its own, if that checkout is at the pull request's head, has no uncommitted changes and no agent in it. Otherwise it gets its own worktree as usual. It works on your branch itself, so it can push it. Herdr app only.",
         group: "Folders",
         live: true,
     },
@@ -1448,12 +1554,16 @@ pub fn pull_rows(ctx: &Context, batches: &[Batch], live: &clients::Inventory) ->
                     ("Starting", "wait", "Asked for on the page. The next pass starts it.".to_string(), 0, None)
                 }
                 Some(h) if matches!(h.outcome, Outcome::Started | Outcome::There) => {
-                    let worktree = settings.worktree(&slug(&t.repo, t.number));
-                    if agent_in(&live.agents, &worktree).is_some() {
+                    let slug = slug(&t.repo, t.number);
+                    let worktree = settings.worktree(&slug);
+                    if claim(&live.agents, &worktree, &slug).is_some() {
                         ("Agent running", "ok", h.note.clone(), h.at, None)
                     } else if !live.unsure.is_empty() {
                         // A client that did not answer may be the one it runs in.
                         ("Agent started", "ok", format!("{} (could not ask: {})", h.note, live.unsure.join("; ")), h.at, None)
+                    } else if let Some((_, path)) = h.note.split_once(CHECKOUT_MARK) {
+                        let note = format!("Its agent has closed. It ran in your checkout at {path}.");
+                        ("Agent closed", "seen", note, h.at, Some("Start again"))
                     } else if worktree.exists() {
                         let note = format!("Its agent has closed. The worktree is still at {}.", worktree.display());
                         ("Agent closed", "seen", note, h.at, Some("Start again"))
@@ -1573,6 +1683,7 @@ pub(super) fn settings_now(ctx: &Context, dry_run: bool) -> Settings {
         // A choice of one for now. Anything else in the file is the first, as every radio reads it.
         agent_kind: AGENTS.iter().find(|(id, _)| *id == ctx.setting("agentsKind")).map_or(AGENTS[0].0, |(id, _)| id).to_string(),
         client: clients::by_id(ctx.setting("agentsClient")),
+        use_checkout: SETTINGS.iter().find(|s| s.key == USE_CHECKOUT_KEY).is_some_and(|s| ctx.flag(s)),
         dry_run,
     }
 }
@@ -1661,6 +1772,7 @@ mod tests {
             worktree_root: PathBuf::from("/d/worktrees"),
             agent_kind: "claude".to_string(),
             client: &clients::HerdrTui,
+            use_checkout: false,
             dry_run: true,
         }
     }
@@ -2596,5 +2708,128 @@ mod tests {
         assert_eq!(rows[0].label, "o/r#1");
         assert_eq!(rows[0].bar, "requested-reviews");
         let _ = std::fs::remove_dir_all(ctx.dir.parent().unwrap());
+    }
+
+    // ── Use existing branch checkout ─────────────────────────────────────────
+
+    /// Every program a recorder ran, one `exe args…` line each.
+    type Ran = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    /// Replays `answer` for every program run, and hands back what was run.
+    fn record_runs(answer: impl Fn(&str) -> Result<String, String>) -> (impl FnMut(&str, &[&str]) -> Result<String, String>, Ran) {
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = ran.clone();
+        let run = move |exe: &str, args: &[&str]| {
+            let line = format!("{exe} {}", args.join(" "));
+            log.borrow_mut().push(line.clone());
+            answer(&line)
+        };
+        (run, ran)
+    }
+
+    const WORKTREES: &str = "worktree /p/r\nHEAD 1111\nbranch refs/heads/main\n\n\
+                             worktree /w/mine\nHEAD abcd\nbranch refs/heads/fix-x\n\n\
+                             worktree /w/detached\nHEAD abcd\ndetached\n\n";
+
+    /// Which worktree has the pull request's branch checked out, and at which commit. A detached
+    /// worktree at the same commit is not a checkout of the branch.
+    #[test]
+    fn the_checkout_of_a_branch_is_found_in_the_worktree_list() {
+        assert_eq!(checkout_of(WORKTREES, "fix-x"), Some(("/w/mine".to_string(), "abcd".to_string())));
+        assert_eq!(checkout_of(WORKTREES, "main"), Some(("/p/r".to_string(), "1111".to_string())));
+        assert_eq!(checkout_of(WORKTREES, "fix"), None, "a prefix is not the branch");
+        assert_eq!(checkout_of(WORKTREES, "nope"), None);
+        assert_eq!(checkout_of("worktree C:/w/x\r\nHEAD ab\r\nbranch refs/heads/b\r\n", "b"), Some(("C:/w/x".to_string(), "ab".to_string())));
+    }
+
+    fn git_answers(head: &'static str, status: &'static str) -> impl Fn(&str) -> Result<String, String> {
+        move |line: &str| match line {
+            l if l.contains("worktree list --porcelain") => Ok(WORKTREES.to_string()),
+            l if l.contains("rev-parse") => Ok(head.to_string()),
+            l if l.contains("status --porcelain") => Ok(status.to_string()),
+            l => Err(format!("unexpected {l}")),
+        }
+    }
+
+    /// Idle means: at the pull request's head, nobody in it, every client answered, nothing uncommitted.
+    #[test]
+    fn an_idle_checkout_at_the_head_is_ready() {
+        let (mut run, ran) = record_runs(git_answers("abcd", ""));
+        let inv = clients::Inventory::default();
+        assert_eq!(existing_checkout("/p/r", "fix-x", "refs/githoot-pr/pr-1-r", &inv, &mut run), Checkout::Ready("/w/mine".into()));
+        assert!(ran.borrow().iter().any(|l| l == "git -C /p/r rev-parse refs/githoot-pr/pr-1-r"), "{:?}", ran.borrow());
+        assert!(ran.borrow().iter().any(|l| l == "git -C /w/mine status --porcelain"), "{:?}", ran.borrow());
+    }
+
+    /// No checkout of the branch: today's own worktree, nothing to say.
+    #[test]
+    fn no_checkout_of_the_branch_is_none() {
+        let (mut run, _) = record_runs(git_answers("abcd", ""));
+        assert_eq!(existing_checkout("/p/r", "other", "refs/githoot-pr/pr-1-r", &clients::Inventory::default(), &mut run), Checkout::None);
+    }
+
+    /// Every reason a checkout is not idle falls back to the own worktree, saying why.
+    #[test]
+    fn a_checkout_that_is_not_idle_is_busy_and_says_why() {
+        let busy = |head: &'static str, status: &'static str, inv: clients::Inventory| {
+            let (mut run, _) = record_runs(git_answers(head, status));
+            match existing_checkout("/p/r", "fix-x", "refs/githoot-pr/pr-1-r", &inv, &mut run) {
+                Checkout::Busy(path, why) => {
+                    assert_eq!(path, "/w/mine");
+                    why
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let none = clients::Inventory::default;
+        assert!(busy("ffff", "", none()).contains("not at the pull request's head"));
+        assert!(busy("abcd", " M src/a.rs\n", none()).contains("uncommitted"));
+        let agent = clients::Inventory { agents: vec![("\\w\\mine\\".into(), "t18".into())], unsure: vec![] };
+        assert!(busy("abcd", "", agent).contains("t18"), "an agent in it, any agent, idle or not");
+        let unsure = clients::Inventory { agents: vec![], unsure: vec!["Herdr: timed out".into()] };
+        assert!(busy("abcd", "", unsure).contains("Herdr: timed out"), "nobody can say who is in it");
+    }
+
+    /// The agent GitHoot started in your checkout is not in its own worktree, but it carries the slug
+    /// as its name, so it is still the claim on the pull request.
+    #[test]
+    fn an_agent_named_after_the_pull_request_is_its_claim_wherever_it_stands() {
+        let agents = vec![("/w/mine".to_string(), "pr-1-r".to_string()), ("/w/pr-2-r".to_string(), "t4".to_string())];
+        assert_eq!(claim(&agents, Path::new("/elsewhere/pr-1-r"), "pr-1-r").as_deref(), Some("pr-1-r"));
+        assert_eq!(claim(&agents, Path::new("/w/pr-2-r"), "pr-2-r").as_deref(), Some("t4"), "in its worktree, as before");
+        assert_eq!(claim(&agents, Path::new("/w/pr-3-r"), "pr-3-r"), None);
+    }
+
+    /// Opt-in, and only the Herdr app takes it: the only client that starts an agent in any folder.
+    #[test]
+    fn using_an_existing_checkout_is_off_by_default_and_only_the_app_takes_it() {
+        assert!(!settings_now(&ctx(""), true).use_checkout);
+        assert!(settings_now(&ctx(&format!("{USE_CHECKOUT_KEY}=on\n")), true).use_checkout);
+        assert!(SETTINGS.iter().any(|s| s.key == USE_CHECKOUT_KEY && s.label == "Use existing branch checkout"));
+        let takes: Vec<&str> = clients::CLIENTS.iter().filter(|c| c.adopts_checkouts()).map(|c| c.id()).collect();
+        assert_eq!(takes, ["herdr-app"]);
+    }
+
+    /// An agent started in your checkout that has closed: not "worktree deleted", which would read
+    /// as your folder gone, but closed, and where it ran.
+    #[test]
+    fn a_closed_agent_that_ran_in_your_checkout_says_so() {
+        let base = std::env::temp_dir().join(format!("githoot-herdr-{}-checkout-rows", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ctx = Context::new(&base, &crate::config::Config::from_text(&format!("agentsWorktreeRoot={}\n", base.join("wt").display())));
+        let entries = vec![pr(1, "t1")];
+        let _ = pass(&ctx, &[batch(PrAxis::ReviewRequested, entries.clone(), true)], false);
+        let key = Target::from_entry(&entries[0]).unwrap().key;
+        let note = format!("started pr-1-r in Herdr app, {CHECKOUT_MARK}/w/mine");
+        let mut state = read_state(&ctx.dir, PrAxis::ReviewRequested);
+        state.insert(key, Handled { updated: "t1".into(), outcome: Outcome::Started, at: 1, note });
+        write_state(&ctx.dir, PrAxis::ReviewRequested, &state).unwrap();
+        let bars = [batch(PrAxis::ReviewRequested, entries, true)];
+        let rows = pull_rows(&ctx, &bars, &clients::Inventory::default());
+        assert_eq!((rows[0].state, rows[0].button), ("Agent closed", Some("Start again")));
+        assert!(rows[0].note.contains("/w/mine"), "{}", rows[0].note);
+        let live = clients::Inventory { agents: vec![("/w/mine".into(), "pr-1-r".into())], unsure: vec![] };
+        assert_eq!(pull_rows(&ctx, &bars, &live)[0].state, "Agent running");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

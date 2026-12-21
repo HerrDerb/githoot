@@ -63,7 +63,8 @@ runner logs it once.
 head. Never the pull request's branch itself: that is usually checked out in your own clone, because
 it is usually *your* pull request, and git refuses one branch in two worktrees. The agent is
 assisting you, not replacing you, so it has to be able to start while you are mid-edit. The branch
-name also makes an accidental push obvious.
+name also makes an accidental push obvious. The one exception is opt-in:
+[Using your existing branch checkout](#using-your-existing-branch-checkout).
 
 ## Switching it on
 
@@ -104,6 +105,7 @@ Below the switch, two cards, both folded shut until you open them:
 | `agentsApproved` | `off` | Start agents for the green bar: your approved pull requests |
 | `agentsCloneRoot` | `~/projects` | Where your clones live, one directory per repository name |
 | `agentsWorktreeRoot` | `~/worktrees` | Where the per-pull-request worktrees go |
+| `agentsUseCheckout` | `off` | Use existing branch checkout: start the agent in your own idle checkout of the pull request's branch instead of a worktree of its own. Herdr app only. See [Using your existing branch checkout](#using-your-existing-branch-checkout) |
 | `agentsDeleteMerged` | `off` | Close the agent and delete the worktree and its branch once the pull request is merged. GitHub only. Experimental. See [Deleting the worktrees of merged pull requests](#deleting-the-worktrees-of-merged-pull-requests) |
 
 Under the client radio sits the chosen client's card: the programs it needs as chips, how to get one
@@ -232,6 +234,34 @@ never runs `herdr-app` itself, so the app does not need to be open:
 - **No folder trust is skipped.** Herdr in a terminal passes `--trust-repository`; `hc` has no such
   switch, so Claude asks whether to trust each new worktree once. The app shows that agent as
   waiting for you.
+
+### Using your existing branch checkout
+
+Off by default: **Use existing branch checkout** under Folders (`agentsUseCheckout=on`). When the pull
+request's branch is already checked out in a worktree of yours, the agent opens **there, in a new
+terminal**, with a fresh session, instead of in a `githoot/pr-<number>-<repo>` worktree of its own.
+Only when that checkout is idle, which means all of these:
+
+- Its branch has the pull request's branch name **and** its `HEAD` is the pull request's head, as just
+  fetched. The name alone could be an unrelated branch of yours that shares a fork's branch name; the
+  commit settles it. A checkout that is behind, or has commits not pushed yet, is not used.
+- No agent of any client is in it, idle or not. That includes a Claude you opened there yourself, so two
+  agents never work in one folder.
+- Every client answered. One that did not might be hiding the agent in it.
+- `git status` shows nothing uncommitted.
+
+When any of these fails, the agent gets its own worktree as usual, and the log line says which checkout
+was passed over and why. Your clone itself counts as a checkout too, when it has the branch.
+
+**It works on your branch, not a throwaway one**, so no push guard is set and the agent can push it,
+with its own permission prompt in front of an explicit push. The shipped prompts still say "You are
+on a throwaway branch; do not push", so edit the prompt if you want it to push. GitHoot never
+recycles or deletes your checkout: it removes only its own `githoot/` worktrees, so
+[deleting merged worktrees](#deleting-the-worktrees-of-merged-pull-requests) leaves it and the agent
+in it alone.
+
+**Herdr app only** for now, since `hc run --cwd` starts in any folder. With Herdr in a terminal or
+Orca, the setting does nothing and every agent gets its own worktree.
 
 ## Orca
 

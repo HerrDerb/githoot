@@ -65,6 +65,11 @@ impl Client for HerdrApp {
         Ok(w.path.to_string())
     }
 
+    /// `hc run --cwd` starts in any folder, and the app shows any git worktree.
+    fn adopts_checkouts(&self) -> bool {
+        true
+    }
+
     /// `--name` is the claim, and unique among live terminals, so a second start for the same pull
     /// request fails instead of doubling up. `--keep` is what the app gives the terminals it adopts.
     fn start(&self, l: &Launch, run: &mut Run) -> Result<(), Trouble> {
