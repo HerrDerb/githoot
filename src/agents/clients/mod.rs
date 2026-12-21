@@ -76,6 +76,11 @@ pub trait Client: Sync + std::fmt::Debug {
     /// Makes the worktree and answers the place to start in. `Trouble::Setup` when the client itself is
     /// not there to ask, so the pull request is tried again as soon as it is.
     fn create(&self, w: &NewWorktree, run: &mut Run) -> Result<String, Trouble>;
+    /// Whether it can start an agent in any folder, such as your own checkout of the pull request's
+    /// branch, not only in a worktree it made. Only such a client takes "Use existing branch checkout".
+    fn adopts_checkouts(&self) -> bool {
+        false
+    }
     /// Starts the agent and gives it its prompt.
     fn start(&self, l: &Launch, run: &mut Run) -> Result<(), Trouble>;
     /// Closes the agent `name` working in `worktree`, as `agents` reported it, so its worktree can go.
